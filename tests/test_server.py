@@ -776,22 +776,39 @@ class TestAgentMonitorServer:
             response = await server._handle_sessions(None)
             assert json.loads(response.text)[0]["agent_state"] == expected
 
-    @pytest.mark.parametrize("agent_type", [AgentType.CODEX, AgentType.QODERCN])
+    @pytest.mark.parametrize("agent_type", [AgentType.AGY, AgentType.CODEX, AgentType.QODERCN])
     async def test_failed_screen_read_is_unknown(self, agent_type: AgentType) -> None:
         server = AgentMonitorServer(connection=None)  # type: ignore[arg-type]
         server._screen_text = AsyncMock(return_value=None)
         assert await server._screen_hint_state(_Session(""), agent_type, "idle") == "unknown"
 
-    async def test_qodercn_screen_turn_completion(self) -> None:
+    @pytest.mark.parametrize(
+        ("agent_type", "running", "idle"),
+        [
+            (
+                AgentType.AGY,
+                "⣯  Generating...\n──────\n> \n──────\nesc to cancel    Gemini 4 Neon · high",
+                "──────\n>\n──────\n? for shortcuts    Gemini 4 Neon · high",
+            ),
+            (
+                AgentType.QODERCN,
+                " ⠴ Thinking... (esc to cancel, 5s)\n──────\n * Type your message",
+                " ? for shortcuts\n──────\n * Type your message",
+            ),
+        ],
+    )
+    async def test_screen_turn_completion(
+        self, agent_type: AgentType, running: str, idle: str
+    ) -> None:
         server = AgentMonitorServer(connection=None)  # type: ignore[arg-type]
-        session = _Session(" ⠴ Thinking... (esc to cancel, 5s)\n──────\n * Type your message")
-        session.name = "Qoder CN"
-        agent = AgentInfo(AgentType.QODERCN, AgentState.IDLE, 20, 10)
+        session = _Session(running)
+        session.name = agent_type.value
+        agent = AgentInfo(agent_type, AgentState.IDLE, 20, 10)
         row = await server._session_row(10, session, "", agent, False, None)
-        assert row["agent_type"] == "qodercn"
+        assert row["agent_type"] == agent_type.value
         assert row["agent_state"] == "running"
         server._session_state.apply([row])
-        session._text = " ? for shortcuts\n──────\n * Type your message"
+        session._text = idle
         row = await server._session_row(10, session, "", agent, False, None)
         [row] = server._session_state.apply([row])
         assert row["agent_state"] == "awaiting_user"

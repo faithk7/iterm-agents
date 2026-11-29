@@ -18,6 +18,8 @@ CURSOR_FOOTER_STALE_SECONDS = 30.0
 
 def screen_shows_active_turn(agent_type: AgentType, screen_text: str) -> bool:
     """True when the agent's composer footer shows a live turn."""
+    if agent_type is AgentType.AGY:
+        return agy_screen_shows_active_turn(screen_text)
     if agent_type is AgentType.CLAUDE:
         return claude_screen_shows_active_turn(screen_text)
     if agent_type is AgentType.CURSOR:
@@ -31,6 +33,17 @@ def screen_shows_active_turn(agent_type: AgentType, screen_text: str) -> bool:
     if agent_type is AgentType.QODERCN:
         return qodercn_screen_shows_active_turn(screen_text)
     return False
+
+
+def agy_screen_shows_active_turn(screen_text: str) -> bool:
+    """Match Antigravity CLI's cancel hint below the live composer."""
+    # shortcut: current agy footer layout, update the fixture if the footer changes.
+    lines = [line.strip() for line in screen_text.rstrip().splitlines()]
+    return (
+        len(lines) >= 2
+        and lines[-2].startswith("──")
+        and re.match(r"^esc to cancel(?:\s{2,}|$)", lines[-1]) is not None
+    )
 
 
 def claude_screen_shows_active_turn(screen_text: str) -> bool:

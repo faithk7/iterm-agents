@@ -5,9 +5,9 @@
 ![iterm-agents: Five agents. One view. Know what's running. Jump to what's finished.](docs/promo-iterm-agents.png)
 
 An iTerm2 toolbelt panel that watches your terminal sessions and shows which
-coding agents are running — Claude Code, Codex, Cursor Agent, Devin, Kimi
-Code, and Qoder CN — so you can see at a glance which turn is still working
-and which just finished, then click through to that pane.
+coding agents are running, including Claude Code, Codex, Cursor Agent, Devin,
+Kimi Code, Qoder CN, and Antigravity CLI. See at a glance which turn is still
+working and which just finished, then click through to that pane.
 
 ![The full iTerm2 window with terminal panes and the Agents toolbelt on the right](docs/iterm-window.png)
 
@@ -21,6 +21,7 @@ and which just finished, then click through to that pane.
 | Devin CLI    | `devin`                                              |
 | Kimi Code    | `kimi` / `kimi-code`                                 |
 | Qoder CN CLI | `qodercn` / `qoderclicn`                             |
+| Antigravity CLI | `agy`                                             |
 
 ## What you get
 

@@ -14,6 +14,7 @@ from typing import TypedDict
 class AgentType(Enum):
     """The coding agents this monitor recognizes."""
 
+    AGY = "agy"
     CLAUDE = "claude"
     CODEX = "codex"
     CURSOR = "cursor"

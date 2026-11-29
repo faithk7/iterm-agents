@@ -12,6 +12,26 @@ from iterm_agents.screen_signals import (
 )
 
 
+class TestAgyScreenShowsActiveTurn:
+    @pytest.mark.parametrize("footer", ["esc to cancel", "esc to cancel    Gemini 4 Neon · high"])
+    def test_cancel_hint_below_composer_is_running(self, footer: str) -> None:
+        screen = f"⣯  Generating...\n──────\n> \n──────\n{footer}\n   \n"
+        assert screen_shows_active_turn(AgentType.AGY, screen)
+
+    @pytest.mark.parametrize(
+        "screen",
+        [
+            "",
+            "──────\n>\n──────\n? for shortcuts    Gemini 4 Neon · high",
+            "──────\nesc to cancel\n──────\n>\n──────\n? for shortcuts",
+            "Use esc to cancel the turn",
+            "──────\nesc to cancellation settings",
+        ],
+    )
+    def test_idle_and_transcript_hints_are_ignored(self, screen: str) -> None:
+        assert not screen_shows_active_turn(AgentType.AGY, screen)
+
+
 class TestQoderCNScreenShowsActiveTurn:
     @pytest.mark.parametrize("status", ["Thinking...", "Generating...", "Running tools..."])
     def test_cancel_hint_above_composer_is_running(self, status: str) -> None:

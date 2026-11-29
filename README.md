@@ -8,7 +8,7 @@
 
 ![完整的 iTerm2 窗口：左侧为终端窗格，右侧为 Agents 面板](docs/iterm-window.png)
 
-支持 Claude Code、Codex、Cursor Agent、Devin CLI、Kimi Code 和 Qoder CN CLI。
+支持 Claude Code、Codex、Cursor Agent、Devin CLI、Kimi Code、Qoder CN CLI 和 Antigravity CLI（`agy`）。
 
 - **实时状态**：`running`（处理中）、`done`（本轮刚结束）、`idle`（空闲）
 - **一键跳转**：点击会话，聚焦对应终端窗格

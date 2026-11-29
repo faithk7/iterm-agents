@@ -228,6 +228,7 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
     background: #3c3c3c;
     color: #aaa;
   }
+  .agent-type.agy { background: linear-gradient(to right, #234f85, #8d3043); color: #fff3f4; }
   .agent-type.claude { background: #452c22; color: #e08a63; }
   .agent-type.codex { background: #1a3a5c; color: #61afef; }
   .agent-type.cursor { background: #2a2a4a; color: #b4b4f0; }

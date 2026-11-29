@@ -565,10 +565,18 @@ class TestDetectAgents:
 
     @pytest.mark.parametrize("busy", [False, True])
     @pytest.mark.parametrize(
-        "command",
-        ["qodercn", "qoderclicn", "/Users/test/.local/bin/qoderclicn --resume"],
+        ("command", "agent_type"),
+        [
+            ("qodercn", AgentType.QODERCN),
+            ("qoderclicn", AgentType.QODERCN),
+            ("/Users/test/.local/bin/qoderclicn --resume", AgentType.QODERCN),
+            ("agy", AgentType.AGY),
+            ("/Users/test/.local/bin/agy --continue", AgentType.AGY),
+        ],
     )
-    def test_qodercn_launch_is_associated_with_session(self, busy: bool, command: str) -> None:
+    def test_busy_child_agent_is_associated_with_session(
+        self, busy: bool, command: str, agent_type: AgentType
+    ) -> None:
         table = _make_table(
             [(10, 1, "zsh"), (20, 10, command), (21, 20, command), (40, 1, command)]
         )
@@ -576,7 +584,7 @@ class TestDetectAgents:
             table[30] = ProcessInfo(30, 20, "caffeinate -dims")
         with patch("iterm_agents.detector._build_process_table", return_value=table):
             [agent] = detect_agents({10})
-        assert agent.agent_type is AgentType.QODERCN
+        assert agent.agent_type is agent_type
         assert agent.pid == 20
         assert agent.session_pid == 10
         assert agent.state is (AgentState.RUNNING if busy else AgentState.IDLE)

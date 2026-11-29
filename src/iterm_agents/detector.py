@@ -155,6 +155,7 @@ def _is_cursor_agent(command: str) -> bool:
 # The Kimi Code CLI sets its process name to `kimi-code`. The desktop app is
 # `Kimi` and the computer-use helper is `kimi-cu`; neither is this CLI.
 _EXECUTABLE_AGENT_TYPES = {
+    "agy": AgentType.AGY,
     "claude": AgentType.CLAUDE,
     "codex": AgentType.CODEX,
     "devin": AgentType.DEVIN,
@@ -254,7 +255,7 @@ def _detect_codex_state(children: dict[int, list[ProcessInfo]], pid: int) -> Age
 
 
 def _detect_busy_child_state(children: dict[int, list[ProcessInfo]], pid: int) -> AgentState:
-    """Cursor Agent, Devin, Kimi Code, and Qoder CN use busy-child hints.
+    """Infer activity for agents that use the shared busy-child hints.
 
     A sleep-prevention or sandbox child means a turn is doing work. With no
     such child the session is listed as idle even if the model is waiting on

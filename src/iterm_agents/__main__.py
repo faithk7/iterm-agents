@@ -45,7 +45,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         prog="iterm-agents",
         description=(
             "iTerm2 agent monitor for Claude Code, Codex, Cursor Agent, Devin, "
-            "Kimi Code, and Qoder CN"
+            "Kimi Code, Qoder CN, and Antigravity CLI (agy)"
         ),
     )
     parser.add_argument(
