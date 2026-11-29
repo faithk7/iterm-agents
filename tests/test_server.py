@@ -783,31 +783,37 @@ class TestAgentMonitorServer:
         assert await server._screen_hint_state(_Session(""), agent_type, "idle") == "unknown"
 
     @pytest.mark.parametrize(
-        ("agent_type", "running", "idle"),
+        ("agent_type", "active_screens", "idle"),
         [
             (
                 AgentType.AGY,
-                "⣯  Generating...\n──────\n> \n──────\nesc to cancel    Gemini 4 Neon · high",
+                (
+                    "⣯  Generating...\n──────\n> \n──────\nesc to cancel    Gemini 4 Neon · high",
+                    "▸ Follow-up (alt+m to send immediately)\n──────\n> \n──────\n"
+                    "  Press up to edit queued messages    auto · Gemini 4 Neon · high\n   \n",
+                ),
                 "──────\n>\n──────\n? for shortcuts    Gemini 4 Neon · high",
             ),
             (
                 AgentType.QODERCN,
-                " ⠴ Thinking... (esc to cancel, 5s)\n──────\n * Type your message",
+                (" ⠴ Thinking... (esc to cancel, 5s)\n──────\n * Type your message",),
                 " ? for shortcuts\n──────\n * Type your message",
             ),
         ],
     )
     async def test_screen_turn_completion(
-        self, agent_type: AgentType, running: str, idle: str
+        self, agent_type: AgentType, active_screens: tuple[str, ...], idle: str
     ) -> None:
         server = AgentMonitorServer(connection=None)  # type: ignore[arg-type]
-        session = _Session(running)
+        session = _Session("")
         session.name = agent_type.value
         agent = AgentInfo(agent_type, AgentState.IDLE, 20, 10)
-        row = await server._session_row(10, session, "", agent, False, None)
-        assert row["agent_type"] == agent_type.value
-        assert row["agent_state"] == "running"
-        server._session_state.apply([row])
+        for screen in active_screens:
+            session._text = screen
+            row = await server._session_row(10, session, "", agent, False, None)
+            assert row["agent_type"] == agent_type.value
+            [row] = server._session_state.apply([row])
+            assert row["agent_state"] == "running"
         session._text = idle
         row = await server._session_row(10, session, "", agent, False, None)
         [row] = server._session_state.apply([row])

@@ -24,6 +24,7 @@ class TestAgyScreenShowsActiveTurn:
             "",
             "──────\n>\n──────\n? for shortcuts    Gemini 4 Neon · high",
             "──────\nesc to cancel\n──────\n>\n──────\n? for shortcuts",
+            "──────\nPress up to edit queued messages\n──────\n>\n──────\n? for shortcuts",
             "Use esc to cancel the turn",
             "──────\nesc to cancellation settings",
         ],

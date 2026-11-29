@@ -36,13 +36,15 @@ def screen_shows_active_turn(agent_type: AgentType, screen_text: str) -> bool:
 
 
 def agy_screen_shows_active_turn(screen_text: str) -> bool:
-    """Match Antigravity CLI's cancel hint below the live composer."""
+    """Match Antigravity CLI's cancel or queue hint below the live composer."""
     # shortcut: current agy footer layout, update the fixture if the footer changes.
     lines = [line.strip() for line in screen_text.rstrip().splitlines()]
     return (
         len(lines) >= 2
         and lines[-2].startswith("──")
-        and re.match(r"^esc to cancel(?:\s{2,}|$)", lines[-1]) is not None
+        and re.match(
+            r"^(?:esc to cancel|Press up to edit queued messages)(?:\s{2,}|$)", lines[-1]
+        ) is not None
     )
 
 
