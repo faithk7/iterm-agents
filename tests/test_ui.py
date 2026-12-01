@@ -50,7 +50,7 @@ function makePanel(savedName = '', probeRule = true) {
     getElementById(id) {
       if (!elements.has(id)) elements.set(id, {
         value: '', innerHTML: '', focus() {}, select() {}, addEventListener() {},
-        style: {setProperty() {}}, offsetWidth: 50,
+        style: {setProperty() {}}, offsetWidth: 50, dataset: {}, setAttribute() {},
         get clientWidth() { probeReads++; return ownerKey ? 49 : 48; },
       });
       return elements.get(id);
@@ -366,7 +366,7 @@ function addListener(registry, key, name, fn) {
 function element(id) {
   if (!elements.has(id)) elements.set(id, {
     value: '', textContent: '', disabled: false, style: {setProperty() {}},
-    focus() {},
+    focus() {}, dataset: {}, setAttribute(name, value) { this[name] = value; },
     addEventListener(name, fn) { addListener(elementListeners, id, name, fn); },
     set innerHTML(html) {
       if (id === 'sessions') {
@@ -402,7 +402,10 @@ const context = vm.createContext({
     getElementById: element,
     addEventListener(name, fn) { addListener(documentListeners, 'document', name, fn); },
     elementFromPoint: () => hitTestCard,
-    querySelectorAll: () => cards,
+    querySelectorAll: selector => selector === '.repo-group'
+      ? [...element('sessions').innerHTML.matchAll(/class="repo-group" data-key="([^"]*)"/g)]
+        .map(([, key]) => ({dataset: {key}}))
+      : cards,
     querySelector: selector => selector === '.agent.current'
       ? cards.find(card => card.classList.contains('current')) : cards[0],
     createElement: () => {
@@ -668,6 +671,30 @@ assert.ok(element('count').textContent.includes('0 done'));
   viewport.scrollY = 400;
   listeners['focus-changed']({data: JSON.stringify({focused: ['one']})});
   assert.equal(scrolls.at(-1).options.top, 0, 'scrolling must clamp at the start of the list');
+
+  vm.runInContext(`
+    allSessions = [
+      {id: 'one', root_repo: '/first', group: {id: 'g1', name: 'First'}},
+      {id: 'two', root_repo: '/second', group: {id: 'g2', name: 'Second'}},
+      {id: 'loose', root_repo: '/first'},
+    ];
+    filterSessions(true);
+  `, context);
+  assert.deepEqual(cards.map(card => card.dataset.session).sort(), ['loose', 'one', 'two']);
+  vm.runInContext('collapseAllGroups(); collapseAllGroups()', context);
+  assert.deepEqual(cards.map(card => card.dataset.session), ['loose']);
+  assert.equal(element('sessions').innerHTML.match(/aria-expanded="false"/g).length, 2);
+
+  const repoToggle = element('toggle-repositories');
+  assert.equal(repoToggle.title, 'Collapse all repositories');
+  vm.runInContext('toggleCollapseAll()', context);
+  assert.equal(repoToggle.dataset.expand, 'true');
+  assert.equal(repoToggle['aria-label'], 'Expand all repositories');
+  assert.equal(cards.length, 0);
+  vm.runInContext('toggleCollapseAll()', context);
+  assert.equal(repoToggle.dataset.expand, 'false');
+  assert.equal(repoToggle['aria-label'], 'Collapse all repositories');
+  assert.deepEqual(cards.map(card => card.dataset.session).sort(), ['loose', 'one', 'two']);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """,
         ],

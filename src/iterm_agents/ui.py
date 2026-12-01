@@ -32,6 +32,11 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
   .refresh-btn:hover { color: #d4d4d4; border-color: #888; }
   .refresh-btn:disabled { opacity: 0.4; cursor: default; }
   .refresh-btn:disabled:hover { color: #888; border-color: #555; }
+  #toggle-repositories svg { vertical-align: -2px; }
+  #toggle-repositories[data-expand="true"] .repo-toggle-chevron {
+    transform: rotate(90deg);
+    transform-origin: 7.5px 10px;
+  }
   .search-box {
     width: 100%;
     padding: 5px 8px;
@@ -337,10 +342,18 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
   <div class="header">
     <span class="title">Agents</span>
     <span>
+      <button class="refresh-btn" id="collapse-groups" title="Collapse all custom groups"
+              aria-label="Collapse all custom groups" onclick="collapseAllGroups()">&#8648;</button>
       <button class="refresh-btn" id="clear-all" title="Mark all done as read"
               onclick="clearAllDone()">&#10003;</button>
-      <button class="refresh-btn" title="Collapse all"
-              onclick="toggleCollapseAll()">&#8847;</button>
+      <button class="refresh-btn" id="toggle-repositories" title="Collapse all repositories"
+              aria-label="Collapse all repositories" onclick="toggleCollapseAll()" disabled>
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor"
+             stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M4 4V2h4l1 1h5v2M2 5h4l1 1h6v8H2z"/>
+          <path class="repo-toggle-chevron" d="m6.5 8 2 2-2 2"/>
+        </svg>
+      </button>
       <button class="refresh-btn" onclick="loadSessions()">&#8635;</button>
     </span>
   </div>
@@ -602,7 +615,7 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
       panelFocusEpoch++;
     });
 
-    // Collapsed repo keys; persists across the per-second re-render.
+    // Collapsed repositories and groups persist across re-renders.
     const collapsedRepos = new Set();
     const collapsedGroups = new Set();
     let closingGroup = false;
@@ -614,6 +627,7 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
       ['Orange', '#f1ad79'], ['Pink', '#eaa1c5'], ['Yellow', '#e2c477'],
     ];
     const sessionsPanel = document.getElementById('sessions');
+    const repoToggle = document.getElementById('toggle-repositories');
 
     sessionsPanel.addEventListener('click', (e) => {
       const groupToggle = e.target.closest('.group-toggle');
@@ -1115,10 +1129,17 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
       filterSessions(true);
     }
 
+    function collapseAllGroups() {
+      for (const session of allSessions) {
+        if (session.group) collapsedGroups.add(session.group.id);
+      }
+      filterSessions(true);
+    }
+
     function toggleCollapseAll() {
       const keys = [...document.querySelectorAll('.repo-group')]
         .map(g => g.dataset.key);
-      const expand = keys.every(k => collapsedRepos.has(k));
+      const expand = repoToggle.dataset.expand === 'true';
       for (const key of keys) {
         if (expand) collapsedRepos.delete(key);
         else collapsedRepos.add(key);
@@ -1294,6 +1315,11 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
             lastRenderedHtml = html;
           }
           lastRenderedInput = key;
+          const expand = sessions.length > 0 && sessions.every(s => collapsedRepos.has(s.root_repo || ''));
+          repoToggle.dataset.expand = String(expand);
+          repoToggle.title = expand ? 'Expand all repositories' : 'Collapse all repositories';
+          repoToggle.setAttribute('aria-label', repoToggle.title);
+          repoToggle.disabled = sessions.length === 0;
         }
         if (reveal) {
           const card = document.querySelector('.agent.current');
