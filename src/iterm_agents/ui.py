@@ -32,11 +32,8 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
   .refresh-btn:hover { color: #d4d4d4; border-color: #888; }
   .refresh-btn:disabled { opacity: 0.4; cursor: default; }
   .refresh-btn:disabled:hover { color: #888; border-color: #555; }
-  #toggle-repositories svg { vertical-align: -2px; }
-  #toggle-repositories[data-expand="true"] .repo-toggle-chevron {
-    transform: rotate(90deg);
-    transform-origin: 7.5px 10px;
-  }
+  .refresh-btn svg { vertical-align: -2px; }
+  #toggle-repositories:not([data-expand="true"]) .repo-expand-bar { display: none; }
   .search-box {
     width: 100%;
     padding: 5px 8px;
@@ -343,15 +340,23 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
     <span class="title">Agents</span>
     <span>
       <button class="refresh-btn" id="collapse-groups" title="Collapse all custom groups"
-              aria-label="Collapse all custom groups" onclick="collapseAllGroups()">&#8648;</button>
+              aria-label="Collapse all custom groups" onclick="collapseAllGroups()">
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor"
+             stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2" y="6" width="9" height="8" rx="1.5"/>
+          <path d="M5 6V3.5A1.5 1.5 0 0 1 6.5 2h6A1.5 1.5 0 0 1 14 3.5v6a1.5 1.5 0 0 1-1.5 1.5H11"/>
+          <path d="M4.5 10h4"/>
+        </svg>
+      </button>
       <button class="refresh-btn" id="clear-all" title="Mark all done as read"
               onclick="clearAllDone()">&#10003;</button>
       <button class="refresh-btn" id="toggle-repositories" title="Collapse all repositories"
               aria-label="Collapse all repositories" onclick="toggleCollapseAll()" disabled>
         <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor"
              stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M4 4V2h4l1 1h5v2M2 5h4l1 1h6v8H2z"/>
-          <path class="repo-toggle-chevron" d="m6.5 8 2 2-2 2"/>
+          <path d="M2 3.7A1.2 1.2 0 0 1 3.2 2.5h3.1l1.4 2h5.1A1.2 1.2 0 0 1 14 5.7v6.6a1.2 1.2 0 0 1-1.2 1.2H3.2A1.2 1.2 0 0 1 2 12.3Z"/>
+          <path d="M6 9h4"/>
+          <path class="repo-expand-bar" d="M8 7v4"/>
         </svg>
       </button>
       <button class="refresh-btn" onclick="loadSessions()">&#8635;</button>
