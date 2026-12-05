@@ -18,6 +18,7 @@ import iterm2.rpc
 import pytest
 from aiohttp import web
 
+from iterm_agents.layout_dialog import LAYOUT_DIALOG_HTML
 from iterm_agents.server import AgentMonitorServer
 from iterm_agents.ui import AGENT_MONITOR_HTML
 
@@ -65,7 +66,7 @@ int main(int argc, char **argv) {
     return binary
 
 
-async def test_layout_picker_in_narrow_webkit_panel(webkit_probe: Path) -> None:
+async def test_layout_picker_in_separate_webview(webkit_probe: Path) -> None:
     """Only selected conversations leave the dialog, including pasted resume hints."""
     server = AgentMonitorServer(connection=None)  # type: ignore[arg-type]
     requests = []
@@ -90,14 +91,10 @@ async def test_layout_picker_in_narrow_webkit_panel(webkit_probe: Path) -> None:
         return {"warnings": []}
 
     server._edit_layout = edit
-    html = AGENT_MONITOR_HTML.replace(
-        "<script>", """<script>window.name = 'iterm-agents:window:w1';""", 1
-    ).replace("</body>", r'''
+    html = LAYOUT_DIALOG_HTML.replace("</body>", r'''
 <script>
 const check = (condition, message) => { if (!condition) throw new Error(message); };
 const dialog = document.getElementById('layout-dialog');
-const saveIcon = document.querySelector('.header button[aria-label="Save Layout"]');
-const resumeIcon = document.querySelector('.header button[aria-label="Resume"]');
 const press = (where, label) => [...where.querySelectorAll('button')]
   .find(button => button.textContent.trim() === label).click();
 async function waitFor(condition, message) {
@@ -108,17 +105,12 @@ async function waitFor(condition, message) {
   throw new Error(message);
 }
 (async () => {
-  for (const button of [saveIcon, resumeIcon]) {
-    check(button.title === button.getAttribute('aria-label') && button.querySelector('svg') &&
-      !button.textContent.trim(), 'toolbar actions use labeled icons');
-  }
-  saveIcon.click();
   await waitFor(() => dialog.open, 'save dialog');
   check(document.activeElement.id === 'layout-title', 'dialog heading gets keyboard focus');
   press(dialog, 'Save layout only');
   await waitFor(() => !dialog.open, 'layout-only save');
 
-  saveIcon.click();
+  openSaveLayout();
   await waitFor(() => dialog.open, 'second save dialog');
   press(dialog, 'Choose conversations');
   await waitFor(() => dialog.querySelectorAll('input[type=checkbox]').length === 2, 'picker');
@@ -128,14 +120,13 @@ async function waitFor(condition, message) {
   press(dialog, 'Save Layout');
   await waitFor(() => !dialog.open, 'selected save');
 
-  resumeIcon.click();
+  openResumeLayout();
   await waitFor(() => dialog.querySelector('input[type=checkbox]'), 'restore choice');
   check(!dialog.querySelector('input:checked'), 'restore choices are unchecked');
-  check(dialog.scrollWidth === dialog.clientWidth, 'dialog fits narrow toolbelt');
+  check(dialog.clientWidth >= 500 && dialog.scrollWidth === dialog.clientWidth, 'wide picker');
   dialog.querySelector('input[type=checkbox]').click();
   press(dialog, 'Restore with selected conversations');
   await waitFor(() => !dialog.open, 'restore');
-  check(document.getElementById('layout-status').textContent === 'Layout restored.', 'success');
   window.webkit.messageHandlers.result.postMessage('DONE layouts worked');
 })().catch(error => window.webkit.messageHandlers.result.postMessage('DONE ' + error.message));
 </script></body>''')
@@ -152,7 +143,7 @@ async function waitFor(condition, message) {
     await site.start()
     server.port = runner.addresses[0][1]
     process = await asyncio.create_subprocess_exec(
-        str(webkit_probe), server.url, "240",
+        str(webkit_probe), server.url + "?mode=save&window=w1", "540",
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
     try:

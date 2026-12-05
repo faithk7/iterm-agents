@@ -11,6 +11,7 @@ import time
 import weakref
 from collections.abc import Callable, Coroutine
 from typing import Any
+from urllib.parse import urlencode
 from uuid import uuid4
 
 import iterm2
@@ -28,6 +29,7 @@ from aiohttp import web
 
 from iterm_agents.detector import detect_agents
 from iterm_agents.git_info import get_git_info
+from iterm_agents.layout_dialog import LAYOUT_DIALOG_HTML, show_layout_dialog
 from iterm_agents.layouts import (
     GroupLayout,
     Layout,
@@ -127,6 +129,7 @@ class AgentMonitorServer:
         self._item_order: dict[tuple[str, str], list[str]] = {}
         self._closing_sessions: set[str] = set()
         self._layout_lock = asyncio.Lock()
+        self._layout_dialog_windows: set[str] = set()
         self._pending_layout_groups: set[str] = set()
         self._cursor_footer: dict[str, tuple[str, float]] = {}
         self._scan_lock = asyncio.Lock()
@@ -182,6 +185,7 @@ class AgentMonitorServer:
         app.router.add_get("/api/clear", self._handle_clear)
         app.router.add_get("/api/label", self._handle_label)
         app.router.add_post("/api/groups", self._handle_group)
+        app.router.add_get("/layout", self._handle_layout_page)
         app.router.add_post("/api/layout", self._handle_layout)
         app.router.add_get("/api/events", self._handle_sse)
         app.router.add_get("/api/ws", self._handle_ws)
@@ -1214,6 +1218,38 @@ class AgentMonitorServer:
             repo_order.append(f"group:{group_id}")
             self._item_order[(root, "")] = repo_order
 
+    async def _handle_layout_page(self, request: web.Request) -> web.Response:
+        return web.Response(
+            text=LAYOUT_DIALOG_HTML,
+            content_type="text/html",
+            headers={"Cache-Control": "no-store", "X-Frame-Options": "DENY"},
+        )
+
+    async def _open_layout_dialog(self, data: dict[str, Any]) -> web.Response:
+        window_id, mode = data.get("window"), data.get("mode")
+        if not isinstance(window_id, str) or mode not in ("save", "resume"):
+            raise web.HTTPBadRequest(text="Expected a terminal window and layout action.")
+        if window_id in self._layout_dialog_windows:
+            raise web.HTTPConflict(text="A layout dialog is already open for this window.")
+        self._layout_dialog_windows.add(window_id)
+        try:
+            app = await iterm2.app.async_get_app(self.connection)
+            window = app.get_window_by_id(window_id) if app is not None else None
+            if window is None:
+                raise web.HTTPNotFound(text="This terminal window is no longer available.")
+            query = urlencode({"window": window_id, "mode": mode})
+            message = await show_layout_dialog(
+                f"{self.url}layout?{query}", await window.async_get_frame()
+            )
+        except web.HTTPException:
+            raise
+        except Exception as error:
+            print(f"iterm-agents: layout dialog failed ({type(error).__name__})", flush=True)
+            raise web.HTTPBadGateway(text="Could not open the layout dialog. Try again.") from error
+        finally:
+            self._layout_dialog_windows.discard(window_id)
+        return web.json_response({"message": message})
+
     async def _handle_layout(self, request: web.Request) -> web.Response:
         """Save or restore the panel's one local layout snapshot."""
         if request.headers.get("Origin") != self.url.rstrip("/"):
@@ -1227,6 +1263,8 @@ class AgentMonitorServer:
         if not isinstance(data, dict):
             raise web.HTTPBadRequest(text="Expected an object.")
         action = data.get("action")
+        if action == "open":
+            return await self._open_layout_dialog(data)
         if action not in ("inspect", "save", "load", "restore", "resume"):
             raise web.HTTPBadRequest(text="Unknown layout action.")
         if self._layout_lock.locked():

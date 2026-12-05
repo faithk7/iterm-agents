@@ -115,3 +115,22 @@ async def test_layout_only_round_trip_preserves_custom_groups(
     (group,) = restarted._groups.values()
     assert restarted._session_group_ids == {"new-0": group["id"], "new-1": group["id"]}
     assert restarted._item_order[(repo, group["id"])] == ["session:new-1", "session:new-0"]
+
+
+async def test_layout_dialog_uses_owning_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    frame = iterm2.Frame(iterm2.Point(140, 60), iterm2.Size(800, 600))
+    window = SimpleNamespace(async_get_frame=AsyncMock(return_value=frame))
+    lookup = {"+source window": window}.get
+    app = SimpleNamespace(get_window_by_id=lookup)
+    monkeypatch.setattr(iterm2.app, "async_get_app", AsyncMock(return_value=app))
+    popup = AsyncMock(return_value="Layout saved.")
+    monkeypatch.setattr("iterm_agents.server.show_layout_dialog", popup)
+    server = AgentMonitorServer(connection=None, port=9000)  # type: ignore[arg-type]
+
+    response = await server._open_layout_dialog({"window": "+source window", "mode": "save"})
+
+    assert response.text == '{"message": "Layout saved."}'
+    popup.assert_awaited_once_with(
+        "http://127.0.0.1:9000/layout?window=%2Bsource+window&mode=save", frame
+    )
+    assert not server._layout_dialog_windows
