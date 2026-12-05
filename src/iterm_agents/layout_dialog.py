@@ -15,20 +15,32 @@ ObjC.import('WebKit');
 ObjC.bindFunction('exit', ['void', ['int']]);
 ObjC.bindFunction('getppid', ['int', []]);
 
-let panel, anchor, monitorPid;
+let panel, anchor, monitorPid, startupDeadline;
+let presented = false;
+let panelHeight;
 
-function finish(message) {
+function finish(message, status = 0) {
   const data = $(JSON.stringify(message)).dataUsingEncoding($.NSUTF8StringEncoding);
   $.NSFileHandle.fileHandleWithStandardOutput.writeData(data);
-  $.exit(0);
+  $.exit(status);
 }
 
 function resize(contentHeight) {
   const height = Math.max(120, Math.min(contentHeight, anchor.maxHeight));
+  if (height === panelHeight) return;
+  panelHeight = height;
   const size = panel.frameRectForContentRect($.NSMakeRect(0, 0, anchor.width, height)).size;
   panel.setFrameDisplay($.NSMakeRect(
     anchor.x - size.width / 2, anchor.y - size.height / 2, size.width, size.height
   ), true);
+}
+
+function present() {
+  if (presented) return;
+  presented = true;
+  panel.makeKeyAndOrderFront(null);
+  $.NSApplication.sharedApplication.activateIgnoringOtherApps(true);
+  panel.alphaValue = 1;
 }
 
 ObjC.registerSubclass({
@@ -41,6 +53,8 @@ ObjC.registerSubclass({
         const name = ObjC.unwrap(message.name);
         if (name === 'dismissLayout') {
           finish(typeof body === 'string' ? body : '');
+        } else if (name === 'presentLayout') {
+          present();
         } else if (name === 'busyLayout') {
           panel.standardWindowButton($.NSWindowCloseButton).enabled = !body;
         } else if (Number.isFinite(body)) {
@@ -56,6 +70,7 @@ ObjC.registerSubclass({
       types: ['void', ['id']],
       implementation: function() {
         if ($.getppid() !== monitorPid) finish('');
+        if (!presented && Date.now() >= startupDeadline) finish('', 1);
       },
     },
   },
@@ -64,6 +79,7 @@ ObjC.registerSubclass({
 function run(args) {
   anchor = JSON.parse(args[1]);
   monitorPid = $.getppid();
+  startupDeadline = Date.now() + 12000;
   const app = $.NSApplication.sharedApplication;
   app.setActivationPolicy($.NSApplicationActivationPolicyAccessory);
   const style = $.NSWindowStyleMaskTitled | $.NSWindowStyleMaskClosable;
@@ -71,6 +87,7 @@ function run(args) {
     $.NSMakeRect(0, 0, anchor.width, 180), style, $.NSBackingStoreBuffered, false
   );
   panel.title = 'Agents';
+  panel.alphaValue = 0;
   panel.releasedWhenClosed = false;
   panel.floatingPanel = false;
   panel.hidesOnDeactivate = false;
@@ -81,6 +98,7 @@ function run(args) {
   const config = $.WKWebViewConfiguration.alloc.init;
   config.websiteDataStore = $.WKWebsiteDataStore.nonPersistentDataStore;
   config.userContentController.addScriptMessageHandlerName(delegate, 'dismissLayout');
+  config.userContentController.addScriptMessageHandlerName(delegate, 'presentLayout');
   config.userContentController.addScriptMessageHandlerName(delegate, 'resizeLayout');
   config.userContentController.addScriptMessageHandlerName(delegate, 'busyLayout');
   const view = $.WKWebView.alloc.initWithFrameConfiguration(
@@ -92,8 +110,8 @@ function run(args) {
     1, delegate, 'checkMonitor:', null, true
   );
   view.loadRequest($.NSURLRequest.requestWithURL($.NSURL.URLWithString(args[0])));
-  panel.makeKeyAndOrderFront(null);
-  app.activateIgnoringOtherApps(true);
+  // Let WebKit lay out and paint before the window becomes visible or takes focus.
+  panel.orderFront(null);
   app.run;
 }
 """
@@ -190,7 +208,7 @@ LAYOUT_DIALOG_HTML = """<!DOCTYPE html>
 
     async function layoutRequest(action, fields = {}) {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 120000);
+      const timer = setTimeout(() => controller.abort(), action === 'load' ? 8000 : 120000);
       try {
         const response = await fetch('/api/layout', {
           method: 'POST',
@@ -314,7 +332,7 @@ LAYOUT_DIALOG_HTML = """<!DOCTYPE html>
     function openResumeLayout() {
       if (layoutBusy) return;
       showLayoutDialog('Resume', '');
-      runLayoutAction('load', {}, ({layout}) => {
+      return runLayoutAction('load', {}, ({layout}) => {
         const description = document.getElementById('layout-description');
         if (!layout) {
           description.textContent = 'Save a layout to resume it here.';
@@ -358,12 +376,34 @@ LAYOUT_DIALOG_HTML = """<!DOCTYPE html>
       completion = '';
     });
     const content = document.getElementById('layout-content');
+    let presented = false;
+    function resizeLayout() {
+      messages?.resizeLayout?.postMessage(content.offsetHeight);
+    }
     new ResizeObserver(() => {
-      if (layoutDialog.open) messages?.resizeLayout?.postMessage(content.offsetHeight);
+      if (layoutDialog.open && presented) resizeLayout();
     }).observe(content);
 
-    if (params.get('mode') === 'resume') openResumeLayout();
-    else openSaveLayout();
+    async function startLayout() {
+      if (params.get('mode') === 'resume') await openResumeLayout();
+      else openSaveLayout();
+
+      resizeLayout();
+      if (!messages?.presentLayout) return;
+      await new Promise(resolve => {
+        // An inactive WebView may throttle animation frames.
+        const timer = setTimeout(resolve, 100);
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+          clearTimeout(timer);
+          resolve();
+        }));
+      });
+      if (layoutDialog.open) {
+        messages.presentLayout.postMessage(null);
+        presented = true;
+      }
+    }
+    startLayout();
   </script>
 </body>
 </html>

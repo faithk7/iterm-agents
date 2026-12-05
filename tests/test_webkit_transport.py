@@ -34,9 +34,21 @@ def webkit_probe(tmp_path_factory: pytest.TempPathFactory) -> Path:
 #import <WebKit/WebKit.h>
 @interface Probe : NSObject <WKScriptMessageHandler>
 @property(strong) WKWebView *view;
+@property BOOL layoutMeasured;
 @end
 @implementation Probe
 - (void)userContentController:(WKUserContentController *)controller didReceiveScriptMessage:(WKScriptMessage *)message {
+    if ([message.name isEqualToString:@"resizeLayout"]) {
+        if (!self.layoutMeasured) {
+            self.layoutMeasured = YES;
+            puts("layout measured"); fflush(stdout);
+        }
+        return;
+    }
+    if ([message.name isEqualToString:@"presentLayout"]) {
+        puts("layout presented"); fflush(stdout);
+        return;
+    }
     printf("%s\n", [[message.body description] UTF8String]); fflush(stdout);
     if ([[message.body description] hasPrefix:@"DONE"]) exit(0);
 }
@@ -48,6 +60,8 @@ int main(int argc, char **argv) {
         Probe *probe = [Probe new];
         WKWebViewConfiguration *config = [WKWebViewConfiguration new];
         [config.userContentController addScriptMessageHandler:probe name:@"result"];
+        [config.userContentController addScriptMessageHandler:probe name:@"resizeLayout"];
+        [config.userContentController addScriptMessageHandler:probe name:@"presentLayout"];
     double width = argc > 2 ? [[NSString stringWithUTF8String:argv[2]] doubleValue] : 400;
     probe.view = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, width, 300) configuration:config];
         [probe.view loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:[NSString stringWithUTF8String:argv[1]]]]];
@@ -66,7 +80,8 @@ int main(int argc, char **argv) {
     return binary
 
 
-async def test_layout_picker_in_separate_webview(webkit_probe: Path) -> None:
+@pytest.mark.parametrize("mode", ["save", "resume"])
+async def test_layout_picker_in_separate_webview(webkit_probe: Path, mode: str) -> None:
     """Only selected conversations leave the dialog, including pasted resume hints."""
     server = AgentMonitorServer(connection=None)  # type: ignore[arg-type]
     requests = []
@@ -82,6 +97,7 @@ async def test_layout_picker_in_separate_webview(webkit_probe: Path) -> None:
         if action == "save":
             return {"groups": 1}
         if action == "load":
+            await asyncio.sleep(0.1)
             return {"layout": {
                 "id": "saved", "panes": 2, "groups": 1,
                 "conversations": [{
@@ -105,28 +121,29 @@ async function waitFor(condition, message) {
   throw new Error(message);
 }
 (async () => {
-  await waitFor(() => dialog.open, 'save dialog');
-  check(document.activeElement.id === 'layout-title', 'dialog heading gets keyboard focus');
-  press(dialog, 'Save layout only');
-  await waitFor(() => !dialog.open, 'layout-only save');
+  await waitFor(() => presented, 'initial layout presentation');
+  if (params.get('mode') === 'save') {
+    check(document.activeElement.id === 'layout-title', 'dialog heading gets keyboard focus');
+    press(dialog, 'Save layout only');
+    await waitFor(() => !dialog.open, 'layout-only save');
 
-  openSaveLayout();
-  await waitFor(() => dialog.open, 'second save dialog');
-  press(dialog, 'Choose conversations');
-  await waitFor(() => dialog.querySelectorAll('input[type=checkbox]').length === 2, 'picker');
-  check(!dialog.querySelector('input:checked'), 'save choices are unchecked');
-  dialog.querySelectorAll('input[type=text]')[1].value = "claude --resume 'Named session'";
-  dialog.querySelectorAll('input[type=checkbox]')[1].click();
-  press(dialog, 'Save Layout');
-  await waitFor(() => !dialog.open, 'selected save');
-
-  openResumeLayout();
-  await waitFor(() => dialog.querySelector('input[type=checkbox]'), 'restore choice');
-  check(!dialog.querySelector('input:checked'), 'restore choices are unchecked');
-  check(dialog.clientWidth >= 500 && dialog.scrollWidth === dialog.clientWidth, 'wide picker');
-  dialog.querySelector('input[type=checkbox]').click();
-  press(dialog, 'Restore with selected conversations');
-  await waitFor(() => !dialog.open, 'restore');
+    openSaveLayout();
+    await waitFor(() => dialog.open, 'second save dialog');
+    press(dialog, 'Choose conversations');
+    await waitFor(() => dialog.querySelectorAll('input[type=checkbox]').length === 2, 'picker');
+    check(!dialog.querySelector('input:checked'), 'save choices are unchecked');
+    dialog.querySelectorAll('input[type=text]')[1].value = "claude --resume 'Named session'";
+    dialog.querySelectorAll('input[type=checkbox]')[1].click();
+    press(dialog, 'Save Layout');
+    await waitFor(() => !dialog.open, 'selected save');
+  } else {
+    check(dialog.querySelector('input[type=checkbox]'), 'Resume loads before presentation');
+    check(!dialog.querySelector('input:checked'), 'restore choices are unchecked');
+    check(dialog.clientWidth >= 500 && dialog.scrollWidth === dialog.clientWidth, 'wide picker');
+    dialog.querySelector('input[type=checkbox]').click();
+    press(dialog, 'Restore with selected conversations');
+    await waitFor(() => !dialog.open, 'restore');
+  }
   window.webkit.messageHandlers.result.postMessage('DONE layouts worked');
 })().catch(error => window.webkit.messageHandlers.result.postMessage('DONE ' + error.message));
 </script></body>''')
@@ -143,19 +160,22 @@ async function waitFor(condition, message) {
     await site.start()
     server.port = runner.addresses[0][1]
     process = await asyncio.create_subprocess_exec(
-        str(webkit_probe), server.url + "?mode=save&window=w1", "540",
+        str(webkit_probe), server.url + f"?mode={mode}&window=w1", "540",
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
     try:
         output, errors = await asyncio.wait_for(process.communicate(), timeout=15)
-        assert output.strip() == b"DONE layouts worked", output.decode() + errors.decode()
-        assert requests == [
+        assert output.splitlines() == [
+            b"layout measured", b"layout presented", b"DONE layouts worked",
+        ], output.decode() + errors.decode()
+        assert requests == ([
             {"action": "save", "window": "w1", "hints": {}},
             {"action": "inspect", "window": "w1"},
             {"action": "save", "window": "w1", "hints": {"two": "claude --resume 'Named session'"}},
+        ] if mode == "save" else [
             {"action": "load", "window": "w1"},
             {"action": "restore", "window": "w1", "layout": "saved", "selected": ["two"]},
-        ]
+        ])
     finally:
         if process.returncode is None:
             process.kill()
