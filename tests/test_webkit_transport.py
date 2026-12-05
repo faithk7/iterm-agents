@@ -65,6 +65,113 @@ int main(int argc, char **argv) {
     return binary
 
 
+async def test_layout_picker_in_narrow_webkit_panel(webkit_probe: Path) -> None:
+    """Only selected conversations leave the dialog, including pasted resume hints."""
+    server = AgentMonitorServer(connection=None)  # type: ignore[arg-type]
+    requests = []
+    panes = [
+        {"id": "one", "title": "First", "path": "/tmp/one", "hint": "devin -r principled-raft"},
+        {"id": "two", "title": "Second", "path": "/tmp/two", "hint": ""},
+    ]
+
+    async def edit(action, data):
+        requests.append(data)
+        if action == "inspect":
+            return {"panes": panes}
+        if action == "save":
+            return {"groups": 1}
+        if action == "load":
+            return {"layout": {
+                "id": "saved", "panes": 2, "groups": 1,
+                "conversations": [{
+                    **panes[1], "conversation": {"agent": "claude", "reference": "Named session"},
+                }],
+            }}
+        return {"warnings": []}
+
+    server._edit_layout = edit
+    html = AGENT_MONITOR_HTML.replace(
+        "<script>", """<script>window.name = 'iterm-agents:window:w1';""", 1
+    ).replace("</body>", r'''
+<script>
+const check = (condition, message) => { if (!condition) throw new Error(message); };
+const dialog = document.getElementById('layout-dialog');
+const saveIcon = document.querySelector('.header button[aria-label="Save Layout"]');
+const resumeIcon = document.querySelector('.header button[aria-label="Resume"]');
+const press = (where, label) => [...where.querySelectorAll('button')]
+  .find(button => button.textContent.trim() === label).click();
+async function waitFor(condition, message) {
+  for (let i = 0; i < 100; i++) {
+    if (condition()) return;
+    await new Promise(resolve => setTimeout(resolve, 15));
+  }
+  throw new Error(message);
+}
+(async () => {
+  for (const button of [saveIcon, resumeIcon]) {
+    check(button.title === button.getAttribute('aria-label') && button.querySelector('svg') &&
+      !button.textContent.trim(), 'toolbar actions use labeled icons');
+  }
+  saveIcon.click();
+  await waitFor(() => dialog.open, 'save dialog');
+  check(document.activeElement.id === 'layout-title', 'dialog heading gets keyboard focus');
+  press(dialog, 'Save layout only');
+  await waitFor(() => !dialog.open, 'layout-only save');
+
+  saveIcon.click();
+  await waitFor(() => dialog.open, 'second save dialog');
+  press(dialog, 'Choose conversations');
+  await waitFor(() => dialog.querySelectorAll('input[type=checkbox]').length === 2, 'picker');
+  check(!dialog.querySelector('input:checked'), 'save choices are unchecked');
+  dialog.querySelectorAll('input[type=text]')[1].value = "claude --resume 'Named session'";
+  dialog.querySelectorAll('input[type=checkbox]')[1].click();
+  press(dialog, 'Save Layout');
+  await waitFor(() => !dialog.open, 'selected save');
+
+  resumeIcon.click();
+  await waitFor(() => dialog.querySelector('input[type=checkbox]'), 'restore choice');
+  check(!dialog.querySelector('input:checked'), 'restore choices are unchecked');
+  check(dialog.scrollWidth === dialog.clientWidth, 'dialog fits narrow toolbelt');
+  dialog.querySelector('input[type=checkbox]').click();
+  press(dialog, 'Restore with selected conversations');
+  await waitFor(() => !dialog.open, 'restore');
+  check(document.getElementById('layout-status').textContent === 'Layout restored.', 'success');
+  window.webkit.messageHandlers.result.postMessage('DONE layouts worked');
+})().catch(error => window.webkit.messageHandlers.result.postMessage('DONE ' + error.message));
+</script></body>''')
+    app = web.Application()
+
+    async def page(_request: web.Request) -> web.Response:
+        return web.Response(text=html, content_type="text/html")
+
+    app.router.add_get("/", page)
+    app.router.add_post("/api/layout", server._handle_layout)
+    runner = web.AppRunner(app, shutdown_timeout=0.1)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    server.port = runner.addresses[0][1]
+    process = await asyncio.create_subprocess_exec(
+        str(webkit_probe), server.url, "240",
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        output, errors = await asyncio.wait_for(process.communicate(), timeout=15)
+        assert output.strip() == b"DONE layouts worked", output.decode() + errors.decode()
+        assert requests == [
+            {"action": "save", "window": "w1", "hints": {}},
+            {"action": "inspect", "window": "w1"},
+            {"action": "save", "window": "w1", "hints": {"two": "claude --resume 'Named session'"}},
+            {"action": "load", "window": "w1"},
+            {"action": "restore", "window": "w1", "layout": "saved", "selected": ["two"]},
+        ]
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+        await runner.cleanup()
+
+
 async def test_repo_groups_in_narrow_webkit_panel(
     webkit_probe: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

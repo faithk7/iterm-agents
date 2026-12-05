@@ -23,10 +23,26 @@ import iterm2.mainmenu
 import iterm2.rpc
 import iterm2.session
 import iterm2.tool
+import iterm2.window
 from aiohttp import web
 
 from iterm_agents.detector import detect_agents
 from iterm_agents.git_info import get_git_info
+from iterm_agents.layouts import (
+    GroupLayout,
+    Layout,
+    LayoutError,
+    Pane,
+    capture_tree,
+    load_layout,
+    pane_profile,
+    panes,
+    parse_resume_hint,
+    restore_window,
+    resume_command,
+    resume_in_pane,
+    save_layout,
+)
 from iterm_agents.models import AgentInfo, AgentState, AgentType, GitInfo, SessionGroup, SessionRow
 from iterm_agents.recovery import register_panel
 from iterm_agents.screen_signals import (
@@ -110,6 +126,8 @@ class AgentMonitorServer:
         self._session_group_ids: dict[str, str] = {}
         self._item_order: dict[tuple[str, str], list[str]] = {}
         self._closing_sessions: set[str] = set()
+        self._layout_lock = asyncio.Lock()
+        self._pending_layout_groups: set[str] = set()
         self._cursor_footer: dict[str, tuple[str, float]] = {}
         self._scan_lock = asyncio.Lock()
         self._scan_rpc_gate = asyncio.Semaphore(self._SCAN_RPC_CONCURRENCY)
@@ -164,6 +182,7 @@ class AgentMonitorServer:
         app.router.add_get("/api/clear", self._handle_clear)
         app.router.add_get("/api/label", self._handle_label)
         app.router.add_post("/api/groups", self._handle_group)
+        app.router.add_post("/api/layout", self._handle_layout)
         app.router.add_get("/api/events", self._handle_sse)
         app.router.add_get("/api/ws", self._handle_ws)
         app.router.add_get("/api/diagnostics", self._handle_diagnostics)
@@ -843,10 +862,26 @@ class AgentMonitorServer:
             if (row.get("root_repo", ""), "") in self._item_order:
                 row["sidebar_position"] = positions[self._sidebar_key(row, group)]
         if fresh:
+            # A newly restored shell may report its repo only after the first scan.
+            known_repos = {row["id"] for row in sessions if row.get("root_repo")}
+            self._pending_layout_groups.intersection_update(self._sessions_by_id)
+            self._pending_layout_groups.difference_update(known_repos, live_memberships)
+            for session_id in self._pending_layout_groups:
+                if session_id in self._session_group_ids:
+                    live_memberships[session_id] = self._session_group_ids[session_id]
             self._session_group_ids = live_memberships
             self._prune_groups()
+            pending_roots = {
+                self._groups[live_memberships[session_id]]["root_repo"]
+                for session_id in self._pending_layout_groups
+                if session_id in live_memberships
+            }
             self._item_order = {
-                scope: items for scope, items in sidebar_items.items() if scope in self._item_order
+                scope: (
+                    self._item_order[scope] if scope[0] in pending_roots else sidebar_items[scope]
+                )
+                for scope in self._item_order
+                if scope in sidebar_items or scope[0] in pending_roots
             }
         # Cached rows can predate a new window. Their absence is not evidence
         # that its confirmed binding is invalid; use the native window snapshot.
@@ -1095,6 +1130,248 @@ class AgentMonitorServer:
             return web.Response(text="no session id", status=400)
         self._session_state.set_label(session_id, request.query.get("label", ""))
         return web.Response(text="ok")
+
+    async def _layout_panes(self, sessions: list[iterm2.session.Session]) -> dict[str, Pane]:
+        async def read(session: iterm2.session.Session) -> Pane:
+            path = await self._scan_session_variable(session, "path")
+            return {
+                "id": session.session_id,
+                "title": session.name or "Terminal",
+                "path": path if isinstance(path, str) and os.path.isabs(path) else "",
+                "size": [session.grid_size.width, session.grid_size.height],
+                "conversation": None,
+            }
+
+        return {
+            pane["id"]: pane
+            for pane in await asyncio.gather(*(
+                read(session) for session in sessions
+            ))
+        }
+
+    async def _layout_hint(self, session: iterm2.session.Session, agent: str) -> str:
+        """Inspect recent output only when the user opens the conversation picker."""
+        async with self._scan_rpc_gate:
+            try:
+                info = await session.async_get_line_info()
+                history = min(40, info.scrollback_buffer_height)
+                recent = await session.async_get_contents(
+                    info.overflow + info.scrollback_buffer_height - history,
+                    history + info.mutable_area_height,
+                )
+            except Exception:
+                recent = []
+        if recent:
+            output = ""
+            for line in recent:
+                output += line.string.rstrip("\0").replace("\0", " ")
+                output += "\n" if line.hard_eol else ""
+        else:
+            output = (await self._screen_text(session)) or ""
+        for hint in reversed(output.splitlines()[-80:]):
+            if conversation := parse_resume_hint(hint, agent):
+                return resume_command(conversation)
+        return ""
+
+    def _capture_layout_groups(self, members: set[str]) -> list[GroupLayout]:
+        order = self._sidebar_order()
+        groups: list[GroupLayout] = []
+        for root, group_order in order.items():
+            if root[1]:
+                continue
+            for key in group_order:
+                if not key.startswith("group:"):
+                    continue
+                group = self._groups[key.removeprefix("group:")]
+                ids = [
+                    item.removeprefix("session:")
+                    for item in order.get((root[0], group["id"]), [])
+                    if item.removeprefix("session:") in members
+                ]
+                if ids:
+                    groups.append({
+                        "name": group["name"], "color": group["color"],
+                        "root_repo": group["root_repo"], "members": ids,
+                    })
+        return groups
+
+    def _restore_layout_groups(
+        self, groups: list[GroupLayout], restored: dict[str, iterm2.session.Session]
+    ) -> None:
+        order = self._sidebar_order()
+        for group in groups:
+            group_id = uuid4().hex
+            root = group["root_repo"]
+            ids = [restored[member].session_id for member in group["members"]]
+            self._groups[group_id] = {
+                "id": group_id, "root_repo": root, "name": group["name"], "color": group["color"],
+            }
+            for session_id in ids:
+                self._session_group_ids[session_id] = group_id
+            self._pending_layout_groups.update(ids)
+            self._item_order[(root, group_id)] = [f"session:{session_id}" for session_id in ids]
+            repo_order = order.setdefault((root, ""), [])
+            repo_order.append(f"group:{group_id}")
+            self._item_order[(root, "")] = repo_order
+
+    async def _handle_layout(self, request: web.Request) -> web.Response:
+        """Save or restore the panel's one local layout snapshot."""
+        if request.headers.get("Origin") != self.url.rstrip("/"):
+            raise web.HTTPForbidden(text="Layout requests must come from the Agents panel.")
+        if request.content_type != "application/json":
+            raise web.HTTPUnsupportedMediaType()
+        try:
+            data = await request.json()
+        except ValueError as error:
+            raise web.HTTPBadRequest(text="Invalid JSON.") from error
+        if not isinstance(data, dict):
+            raise web.HTTPBadRequest(text="Expected an object.")
+        action = data.get("action")
+        if action not in ("inspect", "save", "load", "restore", "resume"):
+            raise web.HTTPBadRequest(text="Unknown layout action.")
+        if self._layout_lock.locked():
+            raise web.HTTPConflict(text="A layout operation is already running.")
+        async with self._layout_lock:
+            try:
+                result = await self._edit_layout(action, data)
+            except LayoutError as error:
+                raise web.HTTPBadRequest(text=str(error)) from error
+            except web.HTTPException:
+                raise
+            except Exception as error:
+                print(f"iterm-agents: layout {action} failed ({type(error).__name__})", flush=True)
+                message = (
+                    "iTerm2 could only restore part of the layout. Check for a new window or tab."
+                    if action in ("restore", "resume")
+                    else "Could not read or save the layout. Try again."
+                )
+                raise web.HTTPBadGateway(text=message) from error
+        return web.json_response(result, headers={"Cache-Control": "no-store"})
+
+    async def _edit_layout(self, action: str, data: dict[str, Any]) -> dict[str, Any]:
+        window_id = data.get("window")
+        window: iterm2.window.Window | None = None
+        if action in ("inspect", "save", "resume"):
+            app = await iterm2.app.async_get_app(self.connection)
+            if app is None or not isinstance(window_id, str):
+                raise LayoutError("Connect this Agents panel to its terminal window and try again.")
+            window = app.get_window_by_id(window_id)
+            if window is None or not window.tabs:
+                raise LayoutError("This terminal window is no longer available.")
+
+        if action in ("inspect", "save"):
+            assert window is not None
+            tabs = list(window.tabs)
+            active_tab = next((i for i, tab in enumerate(tabs) if tab == window.current_tab), 0)
+            tab_layouts = [(tab.root, tab.active_session_id or "") for tab in tabs]
+            sessions = [session for root, _ in tab_layouts for session in root.sessions]
+            if any(tab.minimized_sessions for tab in tabs):
+                raise LayoutError("Show all panes in this window before saving the layout.")
+            agents = {row["id"]: row.get("agent_type", "") for row in self._scan_cache[1]}
+            metadata = await self._layout_panes(sessions)
+
+        if action == "inspect":
+            hints = await asyncio.gather(*(
+                self._layout_hint(session, agents.get(session.session_id, ""))
+                for session in sessions
+            ))
+            return {"panes": [
+                {**pane, "hint": hint} for pane, hint in zip(metadata.values(), hints, strict=True)
+            ]}
+
+        if action == "save":
+            assert window is not None
+            hints_by_id = data.get("hints", {})
+            if not isinstance(hints_by_id, dict) or not hints_by_id.keys() <= metadata.keys():
+                raise LayoutError("The selected panes changed. Open Save Layout again.")
+            for pane_id, hint in hints_by_id.items():
+                conversation = parse_resume_hint(hint) if isinstance(hint, str) else None
+                if not conversation and isinstance(hint, str):
+                    conversation = parse_resume_hint(hint, agents.get(pane_id, ""))
+                if conversation is None:
+                    raise LayoutError(
+                        f'Enter a valid resume command for {metadata[pane_id]["title"]}.'
+                    )
+                metadata[pane_id]["conversation"] = conversation
+            frame = await window.async_get_frame()
+            saved: Layout = {
+                "id": uuid4().hex,
+                "size": [int(frame.size.width), int(frame.size.height)],
+                "active_tab": active_tab,
+                "tabs": [
+                    {"root": capture_tree(root, metadata), "active": active}
+                    for root, active in tab_layouts
+                ],
+                "groups": self._capture_layout_groups(set(metadata)),
+            }
+            await asyncio.to_thread(save_layout, saved)
+            return {"groups": len(saved["groups"]), "conversations": len(hints_by_id)}
+
+        snapshot = await asyncio.to_thread(load_layout)
+        if snapshot is None:
+            if action == "load":
+                return {"layout": None}
+            raise LayoutError("Save a layout first.")
+        saved_panes = {pane["id"]: pane for tab in snapshot["tabs"] for pane in panes(tab["root"])}
+        conversations = {i: pane for i, pane in saved_panes.items() if pane["conversation"]}
+        if action == "load":
+            return {"layout": {
+                "id": snapshot["id"], "tabs": len(snapshot["tabs"]), "panes": len(saved_panes),
+                "groups": len(snapshot["groups"]), "conversations": list(conversations.values()),
+            }}
+        if data.get("layout") != snapshot["id"]:
+            raise web.HTTPConflict(text="The saved layout changed. Open Resume again.")
+        selected = data.get("selected")
+        if (
+            not isinstance(selected, list)
+            or not all(isinstance(i, str) for i in selected)
+            or len(set(selected)) != len(selected)
+            or not set(selected) <= conversations.keys()
+            or (action == "resume" and len(selected) != 1)
+        ):
+            raise LayoutError("Choose saved conversations to resume.")
+        for pane_id in selected:
+            conversation = saved_panes[pane_id]["conversation"]
+            assert conversation is not None
+            resume_command(conversation)
+        warnings: list[str] = []
+        targets = [saved_panes[selected[0]]] if action == "resume" else saved_panes.values()
+        profiles = {}
+        for pane in targets:
+            path = pane["path"]
+            if not path or not os.path.isdir(path):
+                label = path or pane["title"]
+                warning = f"{label}: folder unavailable. Opened in the home directory."
+                if warning not in warnings:
+                    warnings.append(warning)
+                path = _HOME_DIR
+            profiles[pane["id"]] = pane_profile(path)
+
+        if action == "resume":
+            assert window is not None
+            tab = await window.async_create_tab(profile_customizations=profiles[selected[0]])
+            if tab is None or not tab.sessions:
+                raise LayoutError("iTerm2 could not create a tab for the conversation.")
+            restored = {selected[0]: tab.sessions[0]}
+        else:
+            restored = await restore_window(self.connection, snapshot, profiles, warnings)
+            async with self._scan_lock:
+                app = await iterm2.app.async_get_app(self.connection)
+                if app is not None:
+                    self._index_layout(app)
+                self._restore_layout_groups(snapshot["groups"], restored)
+
+        outcomes = await asyncio.gather(*(
+            resume_in_pane(self.connection, restored[i], conversations[i]) for i in selected
+        ), return_exceptions=True)
+        for pane_id, outcome in zip(selected, outcomes, strict=True):
+            if isinstance(outcome, BaseException):
+                title = conversations[pane_id]["title"]
+                warnings.append(f"{title}: could not send the resume command.")
+            elif outcome:
+                warnings.append(outcome)
+        self._spawn_detached(self._refresh_sessions(force=True))
+        return {"warnings": warnings}
 
     def _prune_groups(self) -> None:
         used = set(self._session_group_ids.values())

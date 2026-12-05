@@ -22,7 +22,35 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
     display: flex;
     align-items: center;
     justify-content: space-between;
+    align-items: flex-start;
+    gap: 6px;
     margin-bottom: 8px;
+  }
+  .header-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
+  .layout-trigger, #layout-dialog button { color: #d4d4d4; min-height: 24px; }
+  .layout-trigger { width: 27px; padding-inline: 0; }
+  #layout-dialog {
+    margin: auto; padding: 10px; width: calc(100% - 16px); max-width: 340px;
+    max-height: calc(100% - 16px); overflow: auto; overscroll-behavior: contain;
+    background: #252526; color: #d4d4d4; border: 1px solid #555; border-radius: 5px;
+  }
+  html:has(#layout-dialog:modal) { overflow: hidden; scrollbar-gutter: stable; }
+  #layout-dialog::backdrop { background: #0008; }
+  #layout-title { font-size: 13px; margin-bottom: 8px; }
+  #layout-description { margin-bottom: 8px; }
+  #layout-choices { margin-bottom: 8px; }
+  #layout-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 5px; }
+  #layout-actions button:last-child:not(:only-child) { border-color: #569cd6; }
+  #layout-dialog-status, #layout-status { overflow-wrap: anywhere; }
+  #layout-dialog-status:empty, #layout-status:empty { display: none; }
+  .layout-choice { padding: 6px 0; border-top: 1px solid #444; }
+  .layout-choice label { display: flex; align-items: flex-start; gap: 6px; }
+  .layout-choice input[type="checkbox"] { margin-top: 2px; accent-color: #569cd6; }
+  .layout-choice strong, .layout-choice small { display: block; overflow-wrap: anywhere; }
+  .layout-choice small { color: #aaa; }
+  .layout-choice input[type="text"] {
+    display: block; margin-top: 4px; width: 100%; padding: 4px;
+    color: inherit; background: #1e1e1e; border: 1px solid #555; border-radius: 3px;
   }
   .title { font-size: 13px; font-weight: 600; color: #569cd6; }
   .refresh-btn {
@@ -338,7 +366,7 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
 <body>
   <div class="header">
     <span class="title">Agents</span>
-    <span>
+    <span class="header-actions">
       <button class="refresh-btn" id="collapse-groups" title="Collapse all custom groups"
               aria-label="Collapse all custom groups" onclick="collapseAllGroups()">
         <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor"
@@ -360,6 +388,21 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
         </svg>
       </button>
       <button class="refresh-btn" onclick="loadSessions()">&#8635;</button>
+      <button class="refresh-btn layout-trigger" title="Save Layout" aria-label="Save Layout"
+              onclick="openSaveLayout()">
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor"
+             stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3.5 2.5h7l2 2v9h-9zM5.5 2.5v3h4v-3M5.5 13.5v-5h5v5"/>
+        </svg>
+      </button>
+      <button class="refresh-btn layout-trigger" title="Resume" aria-label="Resume"
+              onclick="openResumeLayout()">
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor"
+             stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="8" cy="8" r="5.75"/>
+          <path d="M7 5.5 10.5 8 7 10.5z"/>
+        </svg>
+      </button>
     </span>
   </div>
   <input type="text" class="search-box" id="search"
@@ -370,6 +413,14 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
   <div id="owner-probe" aria-hidden="true"><div style="height: 100px"></div></div>
   <div class="connection-status" id="connection-status" role="status" hidden></div>
   <div class="connection-status" id="group-status" role="status"></div>
+  <div class="connection-status" id="layout-status" role="status"></div>
+  <dialog id="layout-dialog" aria-labelledby="layout-title" aria-describedby="layout-description">
+    <h2 id="layout-title" tabindex="-1" autofocus></h2>
+    <p id="layout-description"></p>
+    <div id="layout-choices"></div>
+    <p class="connection-status" id="layout-dialog-status" role="status"></p>
+    <div id="layout-actions"></div>
+  </dialog>
   <div id="sessions"><div class="no-results">Loading sessions…</div></div>
   <div class="count" id="count"></div>
 
@@ -404,6 +455,7 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
             if (response.ok === false) {
               const error = new Error('HTTP ' + response.status);
               error.status = response.status;
+              error.response = response;
               throw error;
             }
             return json ? {response, data: await response.json()} : response;
@@ -419,6 +471,178 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
         clearTimeout(timer);
       }
     }
+
+    const layoutDialog = document.getElementById('layout-dialog');
+    let layoutBusy = false;
+    let layoutDialogGeneration = 0;
+
+    function layoutStatus(message, inDialog = true) {
+      document.getElementById(inDialog ? 'layout-dialog-status' : 'layout-status')
+        .textContent = message;
+    }
+
+    async function layoutRequest(action, fields = {}) {
+      const {data} = await panelRequest('/api/layout', true, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({action, window: panelWindowId, ...fields}),
+      }, 120000);
+      return data;
+    }
+
+    function layoutActions(actions) {
+      const footer = document.getElementById('layout-actions');
+      footer.replaceChildren();
+      for (const [label, callback] of [['Cancel', () => layoutDialog.close()], ...actions]) {
+        const button = document.createElement('button');
+        button.className = 'refresh-btn';
+        button.textContent = label;
+        button.addEventListener('click', callback);
+        footer.append(button);
+      }
+    }
+
+    function showLayoutDialog(title, description) {
+      document.getElementById('layout-title').textContent = title;
+      document.getElementById('layout-description').textContent = description;
+      document.getElementById('layout-choices').replaceChildren();
+      layoutActions([]);
+      layoutStatus('');
+      layoutDialogGeneration++;
+      if (!layoutDialog.open) layoutDialog.showModal();
+    }
+
+    async function runLayoutAction(action, fields, onSuccess) {
+      if (layoutBusy) return;
+      const generation = layoutDialogGeneration;
+      const controls = [...layoutDialog.querySelectorAll('button, input')];
+      layoutBusy = true;
+      controls.forEach(control => { control.disabled = true; });
+      layoutStatus('Working…');
+      try {
+        const data = await layoutRequest(action, fields);
+        if (layoutDialog.open && generation === layoutDialogGeneration) {
+          layoutStatus('');
+          onSuccess(data);
+        }
+      } catch (error) {
+        if (layoutDialog.open && generation === layoutDialogGeneration) {
+          layoutStatus(error.response ? await error.response.text() : error.message);
+        }
+      } finally {
+        controls.forEach(control => { control.disabled = false; });
+        layoutBusy = false;
+      }
+    }
+
+    function layoutChoice(pane, hintField) {
+      const row = document.createElement('div');
+      row.className = 'layout-choice';
+      const label = document.createElement('label');
+      const check = document.createElement('input');
+      check.type = 'checkbox';
+      const text = document.createElement('span');
+      const title = document.createElement('strong');
+      title.textContent = pane.conversation
+        ? pane.conversation.agent + ' · ' + pane.conversation.reference : pane.title;
+      const detail = document.createElement('small');
+      detail.textContent = pane.path || 'Folder unavailable';
+      text.append(title, detail);
+      label.append(check, text);
+      row.append(label);
+      if (hintField) {
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.value = pane.hint;
+        input.placeholder = 'Paste resume command';
+        input.setAttribute('aria-label', 'Resume command for ' + pane.title);
+        input.spellcheck = false;
+        row.append(input);
+        hintField.input = input;
+      }
+      document.getElementById('layout-choices').append(row);
+      return check;
+    }
+
+    function finishLayout(message) {
+      layoutStatus(message, false);
+      layoutDialog.close();
+    }
+
+    async function openSaveLayout() {
+      if (layoutBusy) return;
+      if (!(await bindPanelWindow())) {
+        layoutStatus('Connect the Agents panel to this window and try again.', false);
+        return;
+      }
+      showLayoutDialog('Save Layout', 'Save any coding-agent conversations with this layout?');
+      const save = hints => runLayoutAction('save', {hints}, data => {
+        finishLayout(data.groups
+          ? 'Layout saved with ' + data.groups + ' custom ' + (data.groups === 1 ? 'group.' : 'groups.')
+          : 'Layout saved.');
+      });
+      layoutActions([
+        ['Save layout only', () => save({})],
+        ['Choose conversations', () => runLayoutAction('inspect', {}, data => {
+          document.getElementById('layout-description').textContent =
+            'Choose conversations to save, or paste a resume command for a pane.';
+          const fields = data.panes.map(pane => {
+            const field = {id: pane.id};
+            field.check = layoutChoice(pane, field);
+            return field;
+          });
+          layoutActions([['Save Layout', () => {
+            const checked = fields.filter(field => field.check.checked);
+            save(Object.fromEntries(checked.map(field => [field.id, field.input.value])));
+          }]]);
+        })],
+      ]);
+    }
+
+    function openResumeLayout() {
+      if (layoutBusy) return;
+      showLayoutDialog('Resume', '');
+      runLayoutAction('load', {}, ({layout}) => {
+        const description = document.getElementById('layout-description');
+        if (!layout) {
+          description.textContent = 'Save a layout to resume it here.';
+          return;
+        }
+        const panes = layout.panes + (layout.panes === 1 ? ' saved pane' : ' saved panes');
+        const groups = layout.groups + (layout.groups === 1 ? ' custom group' : ' custom groups');
+        description.textContent = layout.groups ? panes + ' · ' + groups : panes;
+        const choices = layout.conversations.map(pane => (
+          {id: pane.id, check: layoutChoice(pane)}
+        ));
+        const restore = (action, selected) => runLayoutAction(action,
+          {layout: layout.id, selected}, data => {
+            const message = action === 'resume' ? 'Conversation opened.' : 'Layout restored.';
+            finishLayout(data.warnings.length ? message + ' ' + data.warnings.join(' ') : message);
+          });
+        const selected = () => choices.filter(pane => pane.check.checked).map(pane => pane.id);
+        const actions = [['Restore layout only', () => restore('restore', [])]];
+        if (choices.length) {
+          actions.push(['Resume in new tab', async () => {
+            if (selected().length !== 1) {
+              layoutStatus('Select one conversation to open in a new tab.');
+              return;
+            }
+            if (await bindPanelWindow()) restore('resume', selected());
+            else layoutStatus('Connect the Agents panel to this window and try again.');
+          }]);
+          actions.push(['Restore with selected conversations', () => {
+            const ids = selected();
+            if (ids.length) restore('restore', ids);
+            else layoutStatus('Select the conversations you want to resume.');
+          }]);
+        }
+        layoutActions(actions);
+      });
+    }
+
+    layoutDialog.addEventListener('cancel', event => {
+      if (layoutBusy) event.preventDefault();
+    });
 
     function connectionStatus(message) {
       const status = document.getElementById('connection-status');
