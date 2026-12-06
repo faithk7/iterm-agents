@@ -158,16 +158,19 @@ LAYOUT_DIALOG_HTML = """<!DOCTYPE html>
   }
   #layout-content { padding: 16px; }
   #layout-title { outline: none; }
-  #layout-choices:empty, #layout-dialog-status:empty { display: none; }
-  #layout-dialog-status { color: #d7ba7d; margin-bottom: 8px; overflow-wrap: anywhere; }
+  #layout-choices:empty { display: none; }
+  #layout-message { display: grid; margin-bottom: 8px; }
+  #layout-message > p { grid-area: 1 / 1; overflow-wrap: anywhere; }
+  #layout-dialog-status { color: #d7ba7d; }
+  #layout-dialog-status:not(:empty) + #layout-description { visibility: hidden; }
   .refresh-btn {
     background: #303031; color: inherit; border: 1px solid #626262; border-radius: 4px;
-    padding: 4px 9px; min-height: 26px; cursor: pointer; font: inherit;
+    padding: 5px 10px; min-height: 32px; cursor: pointer; font: inherit;
   }
   .refresh-btn:hover { border-color: #a0a0a0; }
+  .refresh-btn:active:not(:disabled) { background: #49494a; }
   .refresh-btn:disabled { opacity: .55; cursor: default; }
   #layout-title { font-size: 13px; margin-bottom: 8px; }
-  #layout-description { margin-bottom: 8px; }
   #layout-choices { margin-bottom: 8px; }
   #layout-actions {
     display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 5px; padding-top: 4px;
@@ -188,9 +191,11 @@ LAYOUT_DIALOG_HTML = """<!DOCTYPE html>
   <dialog id="layout-dialog" aria-labelledby="layout-title" aria-describedby="layout-description">
     <section id="layout-content">
       <h2 id="layout-title" tabindex="-1" autofocus></h2>
-      <p id="layout-description"></p>
+      <div id="layout-message">
+        <p id="layout-dialog-status" role="status"></p>
+        <p id="layout-description"></p>
+      </div>
       <div id="layout-choices"></div>
-      <p id="layout-dialog-status" role="status"></p>
       <div id="layout-actions"></div>
     </section>
   </dialog>
@@ -246,11 +251,17 @@ LAYOUT_DIALOG_HTML = """<!DOCTYPE html>
 
     async function runLayoutAction(action, fields, onSuccess) {
       if (layoutBusy) return;
-      const controls = [...layoutDialog.querySelectorAll('button, input')];
-      layoutBusy = true;
-      messages?.busyLayout?.postMessage(true);
+      layoutBusy = action !== 'load';
+      const controls = layoutBusy ? layoutDialog.querySelectorAll('button, input') : [];
+      if (layoutBusy) messages?.busyLayout?.postMessage(true);
       controls.forEach(control => { control.disabled = true; });
-      layoutStatus('Working…');
+      layoutStatus({
+        inspect: 'Finding conversations…',
+        save: 'Saving layout…',
+        load: 'Loading saved layout…',
+        restore: 'Restoring layout…',
+        resume: 'Opening conversation…',
+      }[action]);
       try {
         const data = await layoutRequest(action, fields);
         if (layoutDialog.open) {
@@ -263,8 +274,8 @@ LAYOUT_DIALOG_HTML = """<!DOCTYPE html>
         }
       } finally {
         controls.forEach(control => { control.disabled = false; });
+        if (layoutBusy) messages?.busyLayout?.postMessage(false);
         layoutBusy = false;
-        messages?.busyLayout?.postMessage(false);
       }
     }
 
@@ -376,16 +387,15 @@ LAYOUT_DIALOG_HTML = """<!DOCTYPE html>
       completion = '';
     });
     const content = document.getElementById('layout-content');
-    let presented = false;
     function resizeLayout() {
       messages?.resizeLayout?.postMessage(content.offsetHeight);
     }
     new ResizeObserver(() => {
-      if (layoutDialog.open && presented) resizeLayout();
+      if (layoutDialog.open) resizeLayout();
     }).observe(content);
 
     async function startLayout() {
-      if (params.get('mode') === 'resume') await openResumeLayout();
+      if (params.get('mode') === 'resume') openResumeLayout();
       else openSaveLayout();
 
       resizeLayout();
@@ -399,8 +409,8 @@ LAYOUT_DIALOG_HTML = """<!DOCTYPE html>
         }));
       });
       if (layoutDialog.open) {
+        resizeLayout();
         messages.presentLayout.postMessage(null);
-        presented = true;
       }
     }
     startLayout();

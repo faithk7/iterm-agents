@@ -47,6 +47,7 @@ def webkit_probe(tmp_path_factory: pytest.TempPathFactory) -> Path:
     }
     if ([message.name isEqualToString:@"presentLayout"]) {
         puts("layout presented"); fflush(stdout);
+        [self.view evaluateJavaScript:@"window.layoutPresented = true" completionHandler:nil];
         return;
     }
     printf("%s\n", [[message.body description] UTF8String]); fflush(stdout);
@@ -97,7 +98,6 @@ async def test_layout_picker_in_separate_webview(webkit_probe: Path, mode: str) 
         if action == "save":
             return {"tabs": 9, "groups": 5} if data["hints"] else {"tabs": 1, "groups": 0}
         if action == "load":
-            await asyncio.sleep(0.1)
             return {"layout": {
                 "id": "saved", "panes": 2, "groups": 1,
                 "conversations": [{
@@ -107,12 +107,35 @@ async def test_layout_picker_in_separate_webview(webkit_probe: Path, mode: str) 
         return {"warnings": []}
 
     server._edit_layout = edit
-    html = LAYOUT_DIALOG_HTML.replace("</body>", r'''
+    html = LAYOUT_DIALOG_HTML.replace("    startLayout();", """
+    let releaseLoad;
+    const loadGate = new Promise(resolve => { releaseLoad = resolve; });
+    const sendLayoutRequest = layoutRequest;
+    layoutRequest = async (action, fields) => {
+      if (action === 'load') await loadGate;
+      return sendLayoutRequest(action, fields);
+    };
+    startLayout();
+""").replace("</body>", r'''
 <script>
 const check = (condition, message) => { if (!condition) throw new Error(message); };
 const dialog = document.getElementById('layout-dialog');
-const press = (where, label) => [...where.querySelectorAll('button')]
-  .find(button => button.textContent.trim() === label).click();
+const statusText = () => document.getElementById('layout-dialog-status').textContent;
+const button = label => [...dialog.querySelectorAll('button')]
+  .find(button => button.textContent.trim() === label);
+function press(label, status) {
+  const target = button(label);
+  const top = target.getBoundingClientRect().top;
+  const content = document.getElementById('layout-content');
+  const height = content.offsetHeight;
+  const actions = document.getElementById('layout-actions');
+  check(content.getBoundingClientRect().bottom - actions.getBoundingClientRect().bottom ===
+    parseFloat(getComputedStyle(content).paddingBottom), 'no empty status row below the buttons');
+  target.click();
+  check(target.disabled && statusText() === status, 'click immediately acknowledges ' + label);
+  check(target.getBoundingClientRect().top === top && content.offsetHeight === height,
+    'progress keeps the button and window in place');
+}
 async function waitFor(condition, message) {
   for (let i = 0; i < 100; i++) {
     if (condition()) return;
@@ -121,32 +144,35 @@ async function waitFor(condition, message) {
   throw new Error(message);
 }
 (async () => {
-  await waitFor(() => presented, 'initial layout presentation');
+  await waitFor(() => window.layoutPresented, 'initial layout presentation');
   if (params.get('mode') === 'save') {
     let notice;
     const finish = finishLayout;
     finishLayout = message => { notice = message; finish(message); };
     check(document.activeElement.id === 'layout-title', 'dialog heading gets keyboard focus');
-    press(dialog, 'Save layout only');
+    press('Save layout only', 'Saving layout…');
     await waitFor(() => !dialog.open, 'layout-only save');
     check(notice === 'Layout saved with 1 tab.', 'single-tab notice');
 
     openSaveLayout();
     await waitFor(() => dialog.open, 'second save dialog');
-    press(dialog, 'Choose conversations');
+    press('Choose conversations', 'Finding conversations…');
     await waitFor(() => dialog.querySelectorAll('input[type=checkbox]').length === 2, 'picker');
     check(!dialog.querySelector('input:checked'), 'save choices are unchecked');
     dialog.querySelectorAll('input[type=text]')[1].value = "claude --resume 'Named session'";
     dialog.querySelectorAll('input[type=checkbox]')[1].click();
-    press(dialog, 'Save Layout');
+    press('Save Layout', 'Saving layout…');
     await waitFor(() => !dialog.open, 'selected save');
     check(notice === 'Layout saved with 9 tabs and 5 custom groups.', 'tab and group counts');
   } else {
-    check(dialog.querySelector('input[type=checkbox]'), 'Resume loads before presentation');
+    check(statusText() === 'Loading saved layout…', 'Resume is visible while loading');
+    check(!button('Cancel').disabled, 'Resume can be dismissed while loading');
+    releaseLoad();
+    await waitFor(() => button('Restore with selected conversations'), 'restore choices');
     check(!dialog.querySelector('input:checked'), 'restore choices are unchecked');
     check(dialog.clientWidth >= 500 && dialog.scrollWidth === dialog.clientWidth, 'wide picker');
     dialog.querySelector('input[type=checkbox]').click();
-    press(dialog, 'Restore with selected conversations');
+    press('Restore with selected conversations', 'Restoring layout…');
     await waitFor(() => !dialog.open, 'restore');
   }
   window.webkit.messageHandlers.result.postMessage('DONE layouts worked');
