@@ -17,6 +17,7 @@ from uuid import uuid4
 import iterm2
 import iterm2.api_pb2
 import iterm2.app
+import iterm2.capabilities
 import iterm2.connection
 import iterm2.focus
 import iterm2.keyboard
@@ -128,6 +129,7 @@ class AgentMonitorServer:
         self._session_group_ids: dict[str, str] = {}
         self._item_order: dict[tuple[str, str], list[str]] = {}
         self._closing_sessions: set[str] = set()
+        self._moving_group_pane = False
         self._layout_lock = asyncio.Lock()
         self._layout_dialog_windows: set[str] = set()
         self._pending_layout_groups: set[str] = set()
@@ -1477,6 +1479,68 @@ class AgentMonitorServer:
         self._spawn_detached(self._refresh_sessions(force=True))
         return web.json_response({"closed": closed, "total": len(members)})
 
+    async def _move_session_into_tab(self, source_id: str, destination_id: str) -> None:
+        app = await iterm2.app.async_get_app(self.connection)
+        source = app.get_session_by_id(source_id, include_buried=False) if app else None
+        destination = app.get_session_by_id(destination_id, include_buried=False) if app else None
+        if app is None or source is None or destination is None:
+            raise web.HTTPNotFound(text="A session is no longer available.")
+        _, source_tab = app.get_window_and_tab_for_session(source)
+        _, destination_tab = app.get_window_and_tab_for_session(destination)
+        if source_tab is None or destination_tab is None:
+            raise web.HTTPConflict(text="A session no longer belongs to a tab.")
+        if source_tab.tab_id == destination_tab.tab_id:
+            return
+        if source_tab.tmux_window_id is not None or destination_tab.tmux_window_id is not None:
+            raise web.HTTPUnprocessableEntity(text="Move tmux panes from iTerm2.")
+
+        destination_tab_id = destination_tab.tab_id
+        await app.async_move_session(source, destination, split_vertically=True, before=False)
+        # iTerm2 can decline a split without returning an RPC error.
+        result = await iterm2.rpc.async_list_sessions(self.connection)  # type: ignore[no-untyped-call]
+        for window in result.list_sessions_response.windows:
+            for tab in window.tabs:
+                if tab.tab_id == destination_tab_id:
+                    root = iterm2.session.Splitter.from_node(  # type: ignore[no-untyped-call]
+                        tab.root, self.connection,
+                    )
+                    if {source_id, destination_id} <= {pane.session_id for pane in root.sessions}:
+                        return
+        raise web.HTTPBadGateway(text="iTerm2 did not confirm the pane move.")
+
+    async def _move_group_pane(
+        self, group: SessionGroup | None, source_id: str, destination_id: object,
+    ) -> None:
+        if not source_id or not isinstance(destination_id, str) or (
+            not destination_id or source_id == destination_id
+        ):
+            raise web.HTTPBadRequest(text="Expected two distinct sessions.")
+        rows = {row["id"]: row for row in self._scan_cache[1]}
+        if source_id not in rows or destination_id not in rows:
+            raise web.HTTPNotFound(text="A session is no longer available.")
+        if (
+            group is None or self._group_for_row(rows[destination_id]) != group
+            or rows[source_id].get("root_repo", "") != group["root_repo"]
+        ):
+            raise web.HTTPConflict(text="The destination must still be in a group in this repo.")
+        if self._layout_lock.locked() or self._closing_sessions.intersection(
+            (source_id, destination_id)
+        ):
+            raise web.HTTPConflict(text="A layout or close operation is already running.")
+        self._moving_group_pane = True
+        try:
+            async with self._layout_lock:
+                await asyncio.wait_for(self._move_session_into_tab(source_id, destination_id), 6)
+        except iterm2.capabilities.AppVersionTooOld as error:
+            raise web.HTTPNotImplemented(text="Upgrade iTerm2 to move panes.") from error
+        except web.HTTPException:
+            raise
+        except Exception as error:
+            raise web.HTTPBadGateway(text="iTerm2 did not confirm the pane move.") from error
+        finally:
+            self._moving_group_pane = False
+        self._session_group_ids[source_id] = group["id"]
+
     async def _handle_group(self, request: web.Request) -> web.Response:
         """Edit repo-scoped groups of live session cards."""
         if request.content_type != "application/json":
@@ -1501,13 +1565,20 @@ class AgentMonitorServer:
         if action in ("create", "recolor") and not re.fullmatch(r"#[0-9a-f]{6}", color):
             raise web.HTTPBadRequest(text="Invalid group color")
 
+        if (
+            action in ("close", "move-pane")
+            and request.headers.get("Origin") != self.url.rstrip("/")
+        ):
+            raise web.HTTPForbidden(text="This action must come from the Agents panel.")
+        if self._moving_group_pane:
+            raise web.HTTPConflict(text="A pane move is already running.")
         group = self._groups.get(group_id) if group_id else None
         if action == "close":
-            if request.headers.get("Origin") != self.url.rstrip("/"):
-                raise web.HTTPForbidden(text="Close requests must come from the Agents panel")
             return await self._close_group(group_id, data.get("sessions"))
 
-        if action in ("create", "move"):
+        if action == "move-pane":
+            await self._move_group_pane(group, session_id, data.get("destination"))
+        elif action in ("create", "move"):
             ids = data.get("sessions", [session_id])
             if not isinstance(ids, list) or not ids or not all(isinstance(i, str) for i in ids):
                 raise web.HTTPBadRequest(text="Expected session IDs")

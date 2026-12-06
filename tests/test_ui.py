@@ -695,6 +695,46 @@ assert.ok(element('count').textContent.includes('0 done'));
   assert.equal(repoToggle.dataset.expand, 'false');
   assert.equal(repoToggle['aria-label'], 'Collapse all repositories');
   assert.deepEqual(cards.map(card => card.dataset.session).sort(), ['loose', 'one', 'two']);
+
+  context.paneMoves = [];
+  context.menuItems = [];
+  vm.runInContext(`
+    editGroup = change => paneMoves.push(change);
+    openMenu = items => { menuItems = items; };
+  `, context);
+  const drag = elementListeners.sessions;
+  const transfer = {setData() {}};
+  function dragEvent(id, repo, group) {
+    const card = cards.find(card => card.dataset.session === id);
+    card.classList.add('agent');
+    card.closest = selector => ({
+      '.agent': card, '.custom-group-header, .agent': card,
+      '.custom-group': group ? {dataset: {group}} : null,
+      '.repo-group': {dataset: {key: repo}},
+    })[selector];
+    return {target: card, altKey: true, dataTransfer: transfer,
+      preventDefault() { this.accepted = true; }};
+  }
+  drag.dragstart[0](dragEvent('loose', '/first'));
+  assert.equal(transfer.effectAllowed, 'copyMove');
+  const foreign = dragEvent('two', '/second', 'g2');
+  drag.dragover[0](foreign);
+  assert.equal(foreign.accepted, undefined);
+  const target = dragEvent('one', '/first', 'g1');
+  transfer.effectAllowed = 'copy';
+  drag.dragover[0](target);
+  assert.ok(target.target.classList.contains('drop-target'));
+  assert.equal(transfer.dropEffect, 'copy');
+  drag.drop[0](target);
+  vm.runInContext(`
+    openCtxMenu('loose', 0, 0);
+    menuItems.find(([label]) => label === 'Move to grouped tab…')[1]();
+  `, context);
+  assert.deepEqual(Array.from(context.menuItems, ([label]) => label), ['First · Terminal']);
+  context.menuItems[0][1]();
+  assert.deepEqual(JSON.parse(JSON.stringify(context.paneMoves)), Array(2).fill({
+    action: 'move-pane', session: 'loose', destination: 'one', group: 'g1',
+  }));
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """,
         ],

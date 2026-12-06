@@ -764,9 +764,10 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
         repo: source.closest('.repo-group').dataset.key,
         group: source.closest('.custom-group')?.dataset.group || '',
         session: source.closest('.agent')?.dataset.session || '',
+        pane: e.altKey && source.classList.contains('agent'),
       };
       pointerDown = false;
-      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.effectAllowed = dragging.pane ? 'copyMove' : 'move';
       // WebKit needs a payload to start a drag. Keep the IDs in the panel.
       e.dataTransfer.setData('text/plain', dragging.session ? 'Move session' : 'Move group');
     });
@@ -781,6 +782,11 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
       const card = e.target.closest('.agent');
       const groupArea = e.target.closest('.custom-group');
       const group = groupArea?.dataset.group || '';
+      if (dragging.pane) {
+        const destination = card?.dataset.session;
+        return group && destination && destination !== dragging.session
+          ? {area: card, group, destination, style: 'drop-target'} : null;
+      }
       if (dragging.session) {
         if (group === dragging.group) {
           if (!card || card.dataset.session === dragging.session) return null;
@@ -817,7 +823,9 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
       highlightDropTarget(destination?.area || null, destination?.style);
       if (!destination) return;
       e.preventDefault();
-      e.dataTransfer.dropEffect = 'move';
+      // macOS WebKit can limit the native drag operation to copy while Option is held.
+      e.dataTransfer.dropEffect = destination.destination && e.dataTransfer.effectAllowed === 'copy'
+        ? 'copy' : 'move';
     });
     sessionsPanel.addEventListener('dragleave', (e) => {
       if (dropTarget && !dropTarget.contains(e.relatedTarget)) highlightDropTarget(null);
@@ -829,6 +837,10 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
       const {session, group} = dragging;
       dragging = null;
       highlightDropTarget(null);
+      if (destination.destination) {
+        movePaneIntoGroup(session, destination.destination, destination.group);
+        return;
+      }
       editGroup(destination.target ? {
         action: 'reorder', ...(session ? {session} : {group}),
         target: destination.target, before: destination.before,
@@ -860,6 +872,12 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
         items.push(['Mark as read', () => markSessionRead(sessionId)]);
       if (session) {
         const siblings = itemsInRepo(session.root_repo || '');
+        const targets = siblings.flatMap(([, rows]) => rows)
+          .filter(row => row.group && row.id !== sessionId);
+        if (targets.length) items.push(['Move to grouped tab…', () => openMenu(
+          targets.map(row => [`${row.group.name} · ${row.label || row.name || 'Terminal'}`,
+            () => movePaneIntoGroup(sessionId, row.id, row.group.id)]), x, y,
+          'Choose a destination pane')]);
         const keys = session.group
           ? (siblings.find(([key]) => key === `group:${session.group.id}`)?.[1] || [])
             .map(row => `session:${row.id}`)
@@ -1022,9 +1040,14 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
       (message ? menu.querySelector('.ctx-item') : menu).focus({ preventScroll: true });
     }
 
+    function movePaneIntoGroup(session, destination, group) {
+      return editGroup({action: 'move-pane', session, destination, group});
+    }
+
     async function editGroup(change) {
       const status = document.getElementById('group-status');
       const closing = change.action === 'close';
+      const movingPane = change.action === 'move-pane';
       if (closing) {
         if (closingGroup) return;
         closingGroup = true;
@@ -1041,12 +1064,18 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
         if (closing) {
           const {closed, total} = result.data;
           status.textContent = closed === total ? '' : `Closed ${closed} of ${total} sessions.`;
+        } else if (movingPane) {
+          status.textContent = 'Sessions are in the same tab.';
         }
       } catch (error) {
         if (closing) {
           status.textContent = error.status === 409
             ? `${change.group ? 'Group' : 'Selection'} changed or is closing. Check its sessions and try again.`
             : 'Could not confirm the close result. Check which sessions are still open.';
+        } else if (movingPane) {
+          if (error.status === 501) status.textContent = 'Upgrade iTerm2 to move panes.';
+          else if (error.status === 422) status.textContent = 'Move tmux panes from iTerm2.';
+          else status.textContent = 'Could not confirm the pane move. Check the sessions and try again.';
         } else {
           status.textContent = change.action === 'reorder'
             ? 'Could not reorder items. Try again.' : 'Could not update group. Try again.';

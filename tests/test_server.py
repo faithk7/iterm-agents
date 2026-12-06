@@ -657,6 +657,70 @@ class TestAgentMonitorServer:
         assert close.await_args.kwargs["sessions"] == ["a", "c"]
         await asyncio.gather(*server._detached_tasks)
 
+    async def test_group_pane_move_requires_native_confirmation(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from aiohttp import web
+
+        server = AgentMonitorServer(connection=None)  # type: ignore[arg-type]
+        server._scan_sessions = AsyncMock(return_value=[
+            {"id": "source", "root_repo": "~/project"},
+            {"id": "target", "root_repo": "~/project"},
+        ])
+        await server._handle_sessions(None)
+        source = SimpleNamespace(session_id="source")
+        target = SimpleNamespace(session_id="target")
+        panes = {"source": source, "target": target}
+        tabs = {"source": "first", "target": "second"}
+        native_move = AsyncMock()
+        app = SimpleNamespace(
+            get_session_by_id=lambda session_id, **_: panes.get(session_id),
+            get_window_and_tab_for_session=lambda pane: (
+                None, SimpleNamespace(tab_id=tabs[pane.session_id], tmux_window_id=None),
+            ),
+            async_move_session=native_move,
+        )
+        monkeypatch.setattr(iterm2.app, "async_get_app", AsyncMock(return_value=app))
+
+        async def list_sessions(_connection):
+            layout = iterm2.api_pb2.ListSessionsResponse()
+            window = layout.windows.add()
+            for tab_id in sorted(set(tabs.values())):
+                tab = window.tabs.add(tab_id=tab_id)
+                for session_id, current_tab in tabs.items():
+                    if current_tab == tab_id:
+                        tab.root.links.add().session.unique_identifier = session_id
+            return SimpleNamespace(list_sessions_response=layout)
+
+        monkeypatch.setattr(iterm2.rpc, "async_list_sessions", list_sessions)
+
+        async def post(origin: str | None = None, **data: Any) -> web.StreamResponse:
+            return await server._handle_group(SimpleNamespace(
+                content_type="application/json", json=AsyncMock(return_value=data),
+                headers={"Origin": server.url.rstrip("/") if origin is None else origin},
+            ))
+
+        await post(action="create", session="target", name="G", color="#79b8f3")
+        group = server._session_group_ids["target"]
+        move = dict(action="move-pane", session="source", destination="target", group=group)
+        with pytest.raises(web.HTTPForbidden):
+            await post(origin="https://example.com", **move)
+        native_move.assert_not_awaited()
+        with pytest.raises(web.HTTPBadGateway):
+            await post(**move)
+        assert "source" not in server._session_group_ids
+        native_move.assert_awaited_once_with(source, target, split_vertically=True, before=False)
+
+        async def move_session(*_args, **_kwargs):
+            tabs["source"] = tabs["target"]
+
+        native_move.side_effect = move_session
+        assert (await post(**move)).status == 204
+        assert server._session_group_ids["source"] == group
+        assert (await post(**move)).status == 204
+        assert native_move.await_count == 2
+        await asyncio.gather(*server._detached_tasks)
+
     async def test_initial_failed_scan_reports_unavailable(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
