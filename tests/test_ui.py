@@ -750,14 +750,45 @@ assert.ok(element('count').textContent.includes('0 done'));
     {...move, before: true}, move, {...move, destination: ''}, move,
   ]);
 
-  let clearNotice;
-  context.setTimeout = (fn, delay) => { if (delay === 3000) clearNotice = fn; };
-  context.fetch = async url => ({ok: true, json: async () =>
-    url === '/api/groups' ? {moved: true} : []});
+  const notices = new Map();
+  let timerId = 0;
+  context.setTimeout = (fn, delay) => {
+    const id = ++timerId;
+    if (delay === 5000) notices.set(id, fn);
+    return id;
+  };
+  context.clearTimeout = id => notices.delete(id);
+  const responses = {
+    '/api/groups': {moved: true},
+    '/api/layout': {message: 'Layout saved with 5 custom groups.'},
+  };
+  context.fetch = async url => ({ok: true, json: async () => responses[url] || []});
   await editGroup(move);
-  assert.equal(element('group-status').textContent, 'Pane moved.');
-  clearNotice();
-  assert.equal(element('group-status').textContent, '');
+  await vm.runInContext("openLayoutPopup('save')", context);
+  const paused = "connectionStatus('Updates paused.')";
+  vm.runInContext(paused, context);
+  const messages = {
+    'group-status': 'Pane moved.',
+    'layout-status': 'Layout saved with 5 custom groups.',
+    'connection-status': 'Updates paused.',
+  };
+  for (const [id, message] of Object.entries(messages)) {
+    assert.equal(element(id).textContent, message);
+    assert.equal(element(id).hidden, false);
+  }
+  assert.equal(notices.size, 3);
+  const deadlines = [...notices.keys()];
+  vm.runInContext(paused, context);
+  assert.deepEqual([...notices.keys()], deadlines, 'polls must not delay dismissal');
+  for (const expire of notices.values()) expire();
+  for (const id of Object.keys(messages)) {
+    assert.equal(element(id).textContent, '');
+    assert.equal(element(id).hidden, true);
+  }
+  vm.runInContext(paused, context);
+  assert.equal(notices.size, 0, 'an unchanged warning stays hidden');
+  vm.runInContext("connectionStatus(''); " + paused, context);
+  assert.equal(element('connection-status').hidden, false, 'a new outage shows a warning');
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """,
         ],

@@ -25,7 +25,6 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
   .layout-trigger { color: #d4d4d4; min-height: 24px; }
   .layout-trigger { width: 27px; padding-inline: 0; }
   #layout-status { overflow-wrap: anywhere; }
-  #layout-status:empty { display: none; }
   .refresh-btn {
     background: none; border: 1px solid #555; color: #888;
     border-radius: 3px; padding: 2px 6px; cursor: pointer; font-size: 11px;
@@ -64,7 +63,7 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
   }
   .focus-hint[hidden] { display: none; }
   .connection-status { color: #d7ba7d; margin-bottom: 8px; font-size: 11px; }
-  .connection-status[hidden], #group-status:empty { display: none; }
+  .connection-status[hidden] { display: none; }
   /* WebKit resolves :window-inactive from this WebView's own NSWindow, so the
      probe's scrollbar width reveals whether the panel's window is key. */
   #owner-probe {
@@ -384,8 +383,8 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
           aria-live="polite">Click here to enable the blue focus marker</button>
   <div id="owner-probe" aria-hidden="true"><div style="height: 100px"></div></div>
   <div class="connection-status" id="connection-status" role="status" hidden></div>
-  <div class="connection-status" id="group-status" role="status"></div>
-  <div class="connection-status" id="layout-status" role="status"></div>
+  <div class="connection-status" id="group-status" role="status" hidden></div>
+  <div class="connection-status" id="layout-status" role="status" hidden></div>
   <div id="sessions"><div class="no-results">Loading sessions…</div></div>
   <div class="count" id="count"></div>
 
@@ -436,13 +435,24 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
       }
     }
 
+    const statusTimers = new Map();
+    const STATUS_MS = 5000;
+
+    function showStatus(id, message) {
+      clearTimeout(statusTimers.get(id));
+      const status = document.getElementById(id);
+      status.hidden = !message;
+      status.textContent = message;
+      if (message) statusTimers.set(id, setTimeout(() => showStatus(id, ''), STATUS_MS));
+      else statusTimers.delete(id);
+    }
+
     let layoutPopupPending = false;
 
     async function openLayoutPopup(mode) {
       if (layoutPopupPending) return;
       layoutPopupPending = true;
-      const status = document.getElementById('layout-status');
-      status.textContent = '';
+      showStatus('layout-status', '');
       try {
         if (!(await bindPanelWindow())) {
           throw new Error('Connect the Agents panel to this window and try again.');
@@ -453,18 +463,20 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
           body: JSON.stringify({action: 'open', mode, window: panelWindowId}),
         });
         if (!response.ok) throw new Error(await response.text());
-        status.textContent = (await response.json()).message;
+        showStatus('layout-status', (await response.json()).message);
       } catch (error) {
-        status.textContent = error.message;
+        showStatus('layout-status', error.message);
       } finally {
         layoutPopupPending = false;
       }
     }
 
+    let lastConnectionMessage = '';
+
     function connectionStatus(message) {
-      const status = document.getElementById('connection-status');
-      if (status.textContent !== message) status.textContent = message;
-      if (status.hidden !== !message) status.hidden = !message;
+      if (message === lastConnectionMessage) return;
+      lastConnectionMessage = message;
+      showStatus('connection-status', message);
     }
 
     function panelUrl(path) {
@@ -665,7 +677,6 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
     const collapsedRepos = new Set();
     const collapsedGroups = new Set();
     let closingGroup = false;
-    let paneMoveStatusTimer;
     let dragging = null;
     let dropTarget = null;
     let dropStyle = '';
@@ -1051,16 +1062,16 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
     }
 
     async function editGroup(change) {
-      const status = document.getElementById('group-status');
       const closing = change.action === 'close';
       const movingPane = change.action === 'move-pane';
       if (closing) {
         if (closingGroup) return;
         closingGroup = true;
-        status.textContent = 'Waiting for iTerm2 to close sessions…';
+        showStatus('group-status', 'Waiting for iTerm2 to close sessions…');
       } else if (!closingGroup) {
-        status.textContent = '';
+        showStatus('group-status', '');
       }
+      let message;
       try {
         const result = await panelRequest('/api/groups', closing || movingPane, {
           method: 'POST',
@@ -1069,33 +1080,29 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
         }, closing ? 120000 : 8000);
         if (closing) {
           const {closed, total} = result.data;
-          status.textContent = closed === total ? '' : `Closed ${closed} of ${total} sessions.`;
+          message = closed === total ? '' : `Closed ${closed} of ${total} sessions.`;
         } else if (movingPane) {
-          const message = result.data.moved ? 'Pane moved.' : 'Pane is already in that position.';
-          status.textContent = message;
-          clearTimeout(paneMoveStatusTimer);
-          paneMoveStatusTimer = setTimeout(() => {
-            if (status.textContent === message) status.textContent = '';
-          }, 3000);
+          message = result.data.moved ? 'Pane moved.' : 'Pane is already in that position.';
         }
       } catch (error) {
         if (closing) {
-          status.textContent = error.status === 409
+          message = error.status === 409
             ? `${change.group ? 'Group' : 'Selection'} changed or is closing. Check its sessions and try again.`
             : 'Could not confirm the close result. Check which sessions are still open.';
         } else if (movingPane) {
-          if (error.status === 501) status.textContent = 'Upgrade iTerm2 to move panes.';
-          else if (error.status === 422) status.textContent = 'Move tmux panes from iTerm2.';
+          if (error.status === 501) message = 'Upgrade iTerm2 to move panes.';
+          else if (error.status === 422) message = 'Move tmux panes from iTerm2.';
           else if (error.status === 409 && !change.destination)
-            status.textContent = 'Drop onto a session card to choose the destination tab.';
-          else status.textContent = 'Could not confirm the pane move. Check the sessions and try again.';
+            message = 'Drop onto a session card to choose the destination tab.';
+          else message = 'Could not confirm the pane move. Check the sessions and try again.';
         } else {
-          status.textContent = change.action === 'reorder'
+          message = change.action === 'reorder'
             ? 'Could not reorder items. Try again.' : 'Could not update group. Try again.';
         }
       } finally {
         if (closing) closingGroup = false;
       }
+      if (message !== undefined) showStatus('group-status', message);
       await loadSessions();
     }
 
