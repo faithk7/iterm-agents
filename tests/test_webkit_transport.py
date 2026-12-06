@@ -95,7 +95,7 @@ async def test_layout_picker_in_separate_webview(webkit_probe: Path, mode: str) 
         if action == "inspect":
             return {"panes": panes}
         if action == "save":
-            return {"groups": 1}
+            return {"tabs": 9, "groups": 5} if data["hints"] else {"tabs": 1, "groups": 0}
         if action == "load":
             await asyncio.sleep(0.1)
             return {"layout": {
@@ -123,9 +123,13 @@ async function waitFor(condition, message) {
 (async () => {
   await waitFor(() => presented, 'initial layout presentation');
   if (params.get('mode') === 'save') {
+    let notice;
+    const finish = finishLayout;
+    finishLayout = message => { notice = message; finish(message); };
     check(document.activeElement.id === 'layout-title', 'dialog heading gets keyboard focus');
     press(dialog, 'Save layout only');
     await waitFor(() => !dialog.open, 'layout-only save');
+    check(notice === 'Layout saved with 1 tab.', 'single-tab notice');
 
     openSaveLayout();
     await waitFor(() => dialog.open, 'second save dialog');
@@ -136,6 +140,7 @@ async function waitFor(condition, message) {
     dialog.querySelectorAll('input[type=checkbox]')[1].click();
     press(dialog, 'Save Layout');
     await waitFor(() => !dialog.open, 'selected save');
+    check(notice === 'Layout saved with 9 tabs and 5 custom groups.', 'tab and group counts');
   } else {
     check(dialog.querySelector('input[type=checkbox]'), 'Resume loads before presentation');
     check(!dialog.querySelector('input:checked'), 'restore choices are unchecked');

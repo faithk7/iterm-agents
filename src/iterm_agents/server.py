@@ -1360,7 +1360,10 @@ class AgentMonitorServer:
                 "groups": self._capture_layout_groups(set(metadata)),
             }
             await asyncio.to_thread(save_layout, saved)
-            return {"groups": len(saved["groups"]), "conversations": len(hints_by_id)}
+            return {
+                "tabs": len(saved["tabs"]), "groups": len(saved["groups"]),
+                "conversations": len(hints_by_id),
+            }
 
         snapshot = await asyncio.to_thread(load_layout)
         if snapshot is None:

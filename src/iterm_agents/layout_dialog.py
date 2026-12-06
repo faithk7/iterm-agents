@@ -306,10 +306,10 @@ LAYOUT_DIALOG_HTML = """<!DOCTYPE html>
       if (layoutBusy) return;
       showLayoutDialog('Save Layout', 'Save any coding-agent conversations with this layout?');
       const save = hints => runLayoutAction('save', {hints}, data => {
-        const groupLabel = data.groups === 1 ? 'custom group' : 'custom groups';
-        finishLayout(data.groups
-          ? 'Layout saved with ' + data.groups + ' ' + groupLabel + '.'
-          : 'Layout saved.');
+        const tabs = data.tabs + (data.tabs === 1 ? ' tab' : ' tabs');
+        const groups = data.groups
+          ? ` and ${data.groups} custom ${data.groups === 1 ? 'group' : 'groups'}` : '';
+        finishLayout(`Layout saved with ${tabs}${groups}.`);
       });
       layoutActions([
         ['Save layout only', () => save({})],

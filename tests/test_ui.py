@@ -760,7 +760,7 @@ assert.ok(element('count').textContent.includes('0 done'));
   context.clearTimeout = id => notices.delete(id);
   const responses = {
     '/api/groups': {moved: true},
-    '/api/layout': {message: 'Layout saved with 5 custom groups.'},
+    '/api/layout': {message: 'Layout saved with 9 tabs and 5 custom groups.'},
   };
   context.fetch = async url => ({ok: true, json: async () => responses[url] || []});
   await editGroup(move);
@@ -769,7 +769,7 @@ assert.ok(element('count').textContent.includes('0 done'));
   vm.runInContext(paused, context);
   const messages = {
     'group-status': 'Pane moved.',
-    'layout-status': 'Layout saved with 5 custom groups.',
+    'layout-status': 'Layout saved with 9 tabs and 5 custom groups.',
     'connection-status': 'Updates paused.',
   };
   for (const [id, message] of Object.entries(messages)) {

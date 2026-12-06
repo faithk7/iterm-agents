@@ -94,7 +94,9 @@ async def test_layout_only_round_trip_preserves_custom_groups(
     }
     server._item_order[(repo, "group")] = ["session:old-1", "session:old-0", "session:other-window"]
     server._layout_hint = AsyncMock()
-    assert await server._edit_layout("save", {"window": "w1"}) == {"groups": 1, "conversations": 0}
+    assert await server._edit_layout("save", {"window": "w1"}) == {
+        "tabs": 1, "groups": 1, "conversations": 0,
+    }
     server._layout_hint.assert_not_awaited()
     assert storage.stat().st_mode & 0o777 == 0o600
 
