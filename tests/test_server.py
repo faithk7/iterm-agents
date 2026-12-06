@@ -657,8 +657,9 @@ class TestAgentMonitorServer:
         assert close.await_args.kwargs["sessions"] == ["a", "c"]
         await asyncio.gather(*server._detached_tasks)
 
+    @pytest.mark.parametrize("native_tmux_window_id", [None, "-1"])
     async def test_group_pane_move_requires_native_confirmation(
-        self, monkeypatch: pytest.MonkeyPatch,
+        self, monkeypatch: pytest.MonkeyPatch, native_tmux_window_id: str | None,
     ) -> None:
         from aiohttp import web
 
@@ -666,18 +667,34 @@ class TestAgentMonitorServer:
         server._scan_sessions = AsyncMock(return_value=[
             {"id": "source", "root_repo": "~/project"},
             {"id": "target", "root_repo": "~/project"},
+            {"id": "peer", "root_repo": "~/project"},
         ])
         await server._handle_sessions(None)
         source = SimpleNamespace(session_id="source")
         target = SimpleNamespace(session_id="target")
-        panes = {"source": source, "target": target}
-        tabs = {"source": "first", "target": "second"}
+        panes = {"source": source, "target": target, "peer": SimpleNamespace(session_id="peer")}
+        tabs = {"source": "first", "target": "second", "peer": "third"}
+        pane_order = list(panes)
         native_move = AsyncMock()
+
+        def split_tree(tab_id):
+            root = iterm2.api_pb2.SplitTreeNode(vertical=False)
+            for session_id in pane_order:
+                if tabs[session_id] == tab_id:
+                    root.links.add().session.unique_identifier = session_id
+            return root
+
+        def find_tab(pane):
+            tab_id = tabs[pane.session_id]
+            root = iterm2.session.Splitter.from_node(split_tree(tab_id), None)
+            return None, SimpleNamespace(
+                tab_id=tab_id, tmux_window_id=native_tmux_window_id,
+                root=root, sessions=root.sessions,
+            )
+
         app = SimpleNamespace(
             get_session_by_id=lambda session_id, **_: panes.get(session_id),
-            get_window_and_tab_for_session=lambda pane: (
-                None, SimpleNamespace(tab_id=tabs[pane.session_id], tmux_window_id=None),
-            ),
+            get_window_and_tab_for_session=find_tab,
             async_move_session=native_move,
         )
         monkeypatch.setattr(iterm2.app, "async_get_app", AsyncMock(return_value=app))
@@ -687,9 +704,7 @@ class TestAgentMonitorServer:
             window = layout.windows.add()
             for tab_id in sorted(set(tabs.values())):
                 tab = window.tabs.add(tab_id=tab_id)
-                for session_id, current_tab in tabs.items():
-                    if current_tab == tab_id:
-                        tab.root.links.add().session.unique_identifier = session_id
+                tab.root.CopyFrom(split_tree(tab_id))
             return SimpleNamespace(list_sessions_response=layout)
 
         monkeypatch.setattr(iterm2.rpc, "async_list_sessions", list_sessions)
@@ -700,25 +715,42 @@ class TestAgentMonitorServer:
                 headers={"Origin": server.url.rstrip("/") if origin is None else origin},
             ))
 
-        await post(action="create", session="target", name="G", color="#79b8f3")
+        await post(action="create", sessions=["target", "peer"], name="G", color="#79b8f3")
         group = server._session_group_ids["target"]
-        move = dict(action="move-pane", session="source", destination="target", group=group)
+        move = dict(action="move-pane", session="source", group=group)
         with pytest.raises(web.HTTPForbidden):
             await post(origin="https://example.com", **move)
+        with pytest.raises(web.HTTPConflict) as ambiguous:
+            await post(**move)
+        assert "Drop onto a session card" in ambiguous.value.text
         native_move.assert_not_awaited()
         with pytest.raises(web.HTTPBadGateway):
-            await post(**move)
+            await post(destination="target", before=True, **move)
         assert "source" not in server._session_group_ids
-        native_move.assert_awaited_once_with(source, target, split_vertically=True, before=False)
+        native_move.assert_awaited_once_with(source, target, split_vertically=False, before=False)
 
-        async def move_session(*_args, **_kwargs):
-            tabs["source"] = tabs["target"]
+        async def move_session(pane, destination, *, split_vertically, before):
+            assert not split_vertically
+            tabs[pane.session_id] = tabs[destination.session_id]
+            pane_order.remove(pane.session_id)
+            index = pane_order.index(destination.session_id) + int(before)
+            pane_order.insert(index, pane.session_id)
 
         native_move.side_effect = move_session
-        assert (await post(**move)).status == 204
+        tabs["peer"] = tabs["target"]
+        assert json.loads((await post(**move)).text) == {"moved": True}
         assert server._session_group_ids["source"] == group
-        assert (await post(**move)).status == 204
-        assert native_move.await_count == 2
+        native_move.assert_awaited_with(source, panes["peer"], split_vertically=False, before=True)
+        assert server._sidebar_order()[("~/project", group)] == [
+            "session:target", "session:peer", "session:source",
+        ]
+        above_target = {**move, "destination": "target", "before": True}
+        assert json.loads((await post(**above_target)).text) == {"moved": True}
+        assert server._sidebar_order()[("~/project", group)] == [
+            "session:source", "session:target", "session:peer",
+        ]
+        assert json.loads((await post(**above_target)).text) == {"moved": False}
+        assert native_move.await_count == 3
         await asyncio.gather(*server._detached_tasks)
 
     async def test_initial_failed_scan_reports_unavailable(

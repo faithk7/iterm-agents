@@ -665,6 +665,7 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
     const collapsedRepos = new Set();
     const collapsedGroups = new Set();
     let closingGroup = false;
+    let paneMoveStatusTimer;
     let dragging = null;
     let dropTarget = null;
     let dropStyle = '';
@@ -783,9 +784,12 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
       const groupArea = e.target.closest('.custom-group');
       const group = groupArea?.dataset.group || '';
       if (dragging.pane) {
-        const destination = card?.dataset.session;
-        return group && destination && destination !== dragging.session
-          ? {area: card, group, destination, style: 'drop-target'} : null;
+        const destination = card?.dataset.session || '';
+        if (!group || destination === dragging.session) return null;
+        const placement = card
+          ? insertionTarget(card, destination, card.getBoundingClientRect(), e.clientY)
+          : {area: groupArea, before: false, style: 'drop-target'};
+        return {...placement, group, destination, movePane: true};
       }
       if (dragging.session) {
         if (group === dragging.group) {
@@ -824,7 +828,7 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
       if (!destination) return;
       e.preventDefault();
       // macOS WebKit can limit the native drag operation to copy while Option is held.
-      e.dataTransfer.dropEffect = destination.destination && e.dataTransfer.effectAllowed === 'copy'
+      e.dataTransfer.dropEffect = destination.movePane && e.dataTransfer.effectAllowed === 'copy'
         ? 'copy' : 'move';
     });
     sessionsPanel.addEventListener('dragleave', (e) => {
@@ -837,8 +841,10 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
       const {session, group} = dragging;
       dragging = null;
       highlightDropTarget(null);
-      if (destination.destination) {
-        movePaneIntoGroup(session, destination.destination, destination.group);
+      if (destination.movePane) {
+        movePaneIntoGroup(
+          session, destination.destination, destination.group, destination.before,
+        );
         return;
       }
       editGroup(destination.target ? {
@@ -1040,8 +1046,8 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
       (message ? menu.querySelector('.ctx-item') : menu).focus({ preventScroll: true });
     }
 
-    function movePaneIntoGroup(session, destination, group) {
-      return editGroup({action: 'move-pane', session, destination, group});
+    function movePaneIntoGroup(session, destination, group, before = false) {
+      return editGroup({action: 'move-pane', session, destination, group, before});
     }
 
     async function editGroup(change) {
@@ -1056,7 +1062,7 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
         status.textContent = '';
       }
       try {
-        const result = await panelRequest('/api/groups', closing, {
+        const result = await panelRequest('/api/groups', closing || movingPane, {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify(change),
@@ -1065,7 +1071,12 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
           const {closed, total} = result.data;
           status.textContent = closed === total ? '' : `Closed ${closed} of ${total} sessions.`;
         } else if (movingPane) {
-          status.textContent = 'Sessions are in the same tab.';
+          const message = result.data.moved ? 'Pane moved.' : 'Pane is already in that position.';
+          status.textContent = message;
+          clearTimeout(paneMoveStatusTimer);
+          paneMoveStatusTimer = setTimeout(() => {
+            if (status.textContent === message) status.textContent = '';
+          }, 3000);
         }
       } catch (error) {
         if (closing) {
@@ -1075,6 +1086,8 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
         } else if (movingPane) {
           if (error.status === 501) status.textContent = 'Upgrade iTerm2 to move panes.';
           else if (error.status === 422) status.textContent = 'Move tmux panes from iTerm2.';
+          else if (error.status === 409 && !change.destination)
+            status.textContent = 'Drop onto a session card to choose the destination tab.';
           else status.textContent = 'Could not confirm the pane move. Check the sessions and try again.';
         } else {
           status.textContent = change.action === 'reorder'

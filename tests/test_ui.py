@@ -384,6 +384,7 @@ function element(id) {
               getBoundingClientRect: () => ({
                 top: cardPositions[session] - viewport.scrollY,
                 bottom: cardPositions[session] - viewport.scrollY + 60,
+                height: 60,
               }),
             };
           });
@@ -698,6 +699,7 @@ assert.ok(element('count').textContent.includes('0 done'));
 
   context.paneMoves = [];
   context.menuItems = [];
+  const editGroup = vm.runInContext('editGroup', context);
   vm.runInContext(`
     editGroup = change => paneMoves.push(change);
     openMenu = items => { menuItems = items; };
@@ -721,20 +723,41 @@ assert.ok(element('count').textContent.includes('0 done'));
   drag.dragover[0](foreign);
   assert.equal(foreign.accepted, undefined);
   const target = dragEvent('one', '/first', 'g1');
+  const targetTop = target.target.getBoundingClientRect().top;
+  const upperHalf = {...target, clientY: targetTop + 1};
+  const lowerHalf = {...target, clientY: targetTop + 59};
   transfer.effectAllowed = 'copy';
-  drag.dragover[0](target);
-  assert.ok(target.target.classList.contains('drop-target'));
+  drag.dragover[0](upperHalf);
+  assert.ok(target.target.classList.contains('drop-before'));
   assert.equal(transfer.dropEffect, 'copy');
-  drag.drop[0](target);
+  drag.drop[0](upperHalf);
+  drag.dragstart[0](dragEvent('loose', '/first'));
+  drag.dragover[0](lowerHalf);
+  assert.ok(target.target.classList.contains('drop-after'));
+  drag.drop[0](lowerHalf);
+  drag.dragstart[0](dragEvent('loose', '/first'));
+  const header = {closest: selector => selector === '.agent' ? null :
+    target.target.closest(selector)};
+  drag.drop[0]({...target, target: header});
   vm.runInContext(`
     openCtxMenu('loose', 0, 0);
     menuItems.find(([label]) => label === 'Move to grouped tab…')[1]();
   `, context);
   assert.deepEqual(Array.from(context.menuItems, ([label]) => label), ['First · Terminal']);
   context.menuItems[0][1]();
-  assert.deepEqual(JSON.parse(JSON.stringify(context.paneMoves)), Array(2).fill({
-    action: 'move-pane', session: 'loose', destination: 'one', group: 'g1',
-  }));
+  const move = {action: 'move-pane', session: 'loose', destination: 'one', group: 'g1', before: false};
+  assert.deepEqual(JSON.parse(JSON.stringify(context.paneMoves)), [
+    {...move, before: true}, move, {...move, destination: ''}, move,
+  ]);
+
+  let clearNotice;
+  context.setTimeout = (fn, delay) => { if (delay === 3000) clearNotice = fn; };
+  context.fetch = async url => ({ok: true, json: async () =>
+    url === '/api/groups' ? {moved: true} : []});
+  await editGroup(move);
+  assert.equal(element('group-status').textContent, 'Pane moved.');
+  clearNotice();
+  assert.equal(element('group-status').textContent, '');
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """,
         ],

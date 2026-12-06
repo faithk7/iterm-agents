@@ -10,6 +10,7 @@ import re
 import time
 import weakref
 from collections.abc import Callable, Coroutine
+from itertools import pairwise
 from typing import Any
 from urllib.parse import urlencode
 from uuid import uuid4
@@ -83,6 +84,20 @@ async def _session_variable(session: iterm2.session.Session, name: str) -> objec
         return await session.async_get_variable(name)
     except Exception:
         return None
+
+
+def _panes_are_stacked(root: iterm2.session.Splitter, above_id: str, below_id: str) -> bool:
+    children = root.children
+    if not root.vertical and any(
+        isinstance(above, iterm2.session.Session) and above.session_id == above_id
+        and isinstance(below, iterm2.session.Session) and below.session_id == below_id
+        for above, below in pairwise(children)
+    ):
+        return True
+    return any(
+        _panes_are_stacked(child, above_id, below_id)
+        for child in children if isinstance(child, iterm2.session.Splitter)
+    )
 
 
 class AgentMonitorServer:
@@ -1479,9 +1494,12 @@ class AgentMonitorServer:
         self._spawn_detached(self._refresh_sessions(force=True))
         return web.json_response({"closed": closed, "total": len(members)})
 
-    async def _move_session_into_tab(self, source_id: str, destination_id: str) -> None:
+    async def _move_session_into_tab(
+        self, source_id: str, destination_ids: list[str], *, before: bool,
+    ) -> bool:
         app = await iterm2.app.async_get_app(self.connection)
         source = app.get_session_by_id(source_id, include_buried=False) if app else None
+        destination_id = destination_ids[-1]
         destination = app.get_session_by_id(destination_id, include_buried=False) if app else None
         if app is None or source is None or destination is None:
             raise web.HTTPNotFound(text="A session is no longer available.")
@@ -1489,13 +1507,20 @@ class AgentMonitorServer:
         _, destination_tab = app.get_window_and_tab_for_session(destination)
         if source_tab is None or destination_tab is None:
             raise web.HTTPConflict(text="A session no longer belongs to a tab.")
-        if source_tab.tab_id == destination_tab.tab_id:
-            return
-        if source_tab.tmux_window_id is not None or destination_tab.tmux_window_id is not None:
+        if not set(destination_ids) <= {pane.session_id for pane in destination_tab.sessions}:
+            raise web.HTTPConflict(text="Drop onto a session card to choose the destination tab.")
+        above_id, below_id = (source_id, destination_id) if before else (destination_id, source_id)
+        if source_tab.tab_id == destination_tab.tab_id and _panes_are_stacked(
+            destination_tab.root, above_id, below_id,
+        ):
+            return False
+        # iTerm2 can report a native tab's tmux window ID as the string "-1".
+        if any(tab.tmux_window_id not in (None, "-1") for tab in (source_tab, destination_tab)):
             raise web.HTTPUnprocessableEntity(text="Move tmux panes from iTerm2.")
 
         destination_tab_id = destination_tab.tab_id
-        await app.async_move_session(source, destination, split_vertically=True, before=False)
+        # iTerm2's move_session reverses the before flag for top-to-bottom splits.
+        await app.async_move_session(source, destination, split_vertically=False, before=not before)
         # iTerm2 can decline a split without returning an RPC error.
         result = await iterm2.rpc.async_list_sessions(self.connection)  # type: ignore[no-untyped-call]
         for window in result.list_sessions_response.windows:
@@ -1504,33 +1529,39 @@ class AgentMonitorServer:
                     root = iterm2.session.Splitter.from_node(  # type: ignore[no-untyped-call]
                         tab.root, self.connection,
                     )
-                    if {source_id, destination_id} <= {pane.session_id for pane in root.sessions}:
-                        return
+                    if _panes_are_stacked(root, above_id, below_id):
+                        return True
         raise web.HTTPBadGateway(text="iTerm2 did not confirm the pane move.")
 
     async def _move_group_pane(
-        self, group: SessionGroup | None, source_id: str, destination_id: object,
-    ) -> None:
-        if not source_id or not isinstance(destination_id, str) or (
-            not destination_id or source_id == destination_id
-        ):
+        self, group: SessionGroup | None, source_id: str, destination_id: object, before: object,
+    ) -> bool:
+        if not source_id or not isinstance(destination_id, str) or source_id == destination_id:
             raise web.HTTPBadRequest(text="Expected two distinct sessions.")
+        if not isinstance(before, bool):
+            raise web.HTTPBadRequest(text="Expected a before flag.")
         rows = {row["id"]: row for row in self._scan_cache[1]}
-        if source_id not in rows or destination_id not in rows:
+        if source_id not in rows or (destination_id and destination_id not in rows):
             raise web.HTTPNotFound(text="A session is no longer available.")
-        if (
-            group is None or self._group_for_row(rows[destination_id]) != group
-            or rows[source_id].get("root_repo", "") != group["root_repo"]
-        ):
+        if group is None or rows[source_id].get("root_repo", "") != group["root_repo"]:
             raise web.HTTPConflict(text="The destination must still be in a group in this repo.")
+        scope = (group["root_repo"], group["id"])
+        source_key = f"session:{source_id}"
+        items = [item for item in self._sidebar_order().get(scope, []) if item != source_key]
+        members = [item.removeprefix("session:") for item in items]
+        if not members or (destination_id and destination_id not in members):
+            raise web.HTTPConflict(text="The destination is no longer in that group.")
+        destinations = [destination_id] if destination_id else members
         if self._layout_lock.locked() or self._closing_sessions.intersection(
-            (source_id, destination_id)
+            [source_id, *destinations]
         ):
             raise web.HTTPConflict(text="A layout or close operation is already running.")
         self._moving_group_pane = True
         try:
             async with self._layout_lock:
-                await asyncio.wait_for(self._move_session_into_tab(source_id, destination_id), 6)
+                moved = await asyncio.wait_for(
+                    self._move_session_into_tab(source_id, destinations, before=before), 6,
+                )
         except iterm2.capabilities.AppVersionTooOld as error:
             raise web.HTTPNotImplemented(text="Upgrade iTerm2 to move panes.") from error
         except web.HTTPException:
@@ -1540,6 +1571,10 @@ class AgentMonitorServer:
         finally:
             self._moving_group_pane = False
         self._session_group_ids[source_id] = group["id"]
+        anchor = items.index(f"session:{destinations[-1]}")
+        items.insert(anchor if before else anchor + 1, source_key)
+        self._item_order[scope] = items
+        return moved
 
     async def _handle_group(self, request: web.Request) -> web.Response:
         """Edit repo-scoped groups of live session cards."""
@@ -1576,8 +1611,11 @@ class AgentMonitorServer:
         if action == "close":
             return await self._close_group(group_id, data.get("sessions"))
 
+        pane_moved = None
         if action == "move-pane":
-            await self._move_group_pane(group, session_id, data.get("destination"))
+            pane_moved = await self._move_group_pane(
+                group, session_id, data.get("destination", ""), data.get("before", False),
+            )
         elif action in ("create", "move"):
             ids = data.get("sessions", [session_id])
             if not isinstance(ids, list) or not ids or not all(isinstance(i, str) for i in ids):
@@ -1643,6 +1681,8 @@ class AgentMonitorServer:
 
         self._prune_groups()
         self._spawn_detached(self._broadcast_sse("sessions-changed"))
+        if pane_moved is not None:
+            return web.json_response({"moved": pane_moved})
         return web.Response(status=204)
 
     async def _screen_text(self, session: iterm2.session.Session) -> str | None:
