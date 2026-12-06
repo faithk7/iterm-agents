@@ -19,11 +19,6 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
   }
   input { -webkit-user-select: text; user-select: text; }
   .header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    align-items: flex-start;
-    gap: 6px;
     margin-bottom: 8px;
   }
   .header-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
@@ -31,7 +26,6 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
   .layout-trigger { width: 27px; padding-inline: 0; }
   #layout-status { overflow-wrap: anywhere; }
   #layout-status:empty { display: none; }
-  .title { font-size: 13px; font-weight: 600; color: #569cd6; }
   .refresh-btn {
     background: none; border: 1px solid #555; color: #888;
     border-radius: 3px; padding: 2px 6px; cursor: pointer; font-size: 11px;
@@ -344,7 +338,6 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
 </head>
 <body>
   <div class="header">
-    <span class="title">Agents</span>
     <span class="header-actions">
       <button class="refresh-btn" id="collapse-groups" title="Collapse all custom groups"
               aria-label="Collapse all custom groups" onclick="collapseAllGroups()">
