@@ -1,4 +1,4 @@
-"""Save one iTerm window and rebuild it with fresh terminal sessions."""
+"""Save an iTerm window's layout and rebuild its tabs with fresh terminal sessions."""
 
 from __future__ import annotations
 
@@ -16,7 +16,6 @@ from iterm2.connection import Connection
 from iterm2.profile import InitialWorkingDirectory, LocalWriteOnlyProfile, Profile
 from iterm2.prompt import PromptState, async_get_last_prompt
 from iterm2.session import Session, Splitter
-from iterm2.tab import Tab
 from iterm2.util import Size
 from iterm2.window import Window
 
@@ -156,12 +155,15 @@ def load_layout() -> Layout | None:
 
 
 def save_layout(layout: Layout) -> None:
-    path = layout_path()
+    write_json(layout_path(), layout)
+
+
+def write_json(path: Path, data: object) -> None:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
         temporary = Path(stream.name)
         try:
-            json.dump(layout, stream)
+            json.dump(data, stream)
             stream.flush()
             temporary.replace(path)
         finally:
@@ -198,35 +200,21 @@ async def fill_split(
         await fill_split(child, anchor, profiles, restored)
 
 
-async def restore_window(
-    connection: Connection,
+async def restore_tabs(
+    window: Window,
     layout: Layout,
     profiles: dict[str, LocalWriteOnlyProfile],
     warnings: list[str],
 ) -> dict[str, Session]:
     tabs = layout["tabs"]
-    window = await Window.async_create(
-        connection, profile_customizations=profiles[next(panes(tabs[0]["root"]))["id"]]
-    )
-    if window is None or not window.tabs:
-        raise LayoutError("iTerm2 could not open a window for the saved layout.")
-    try:
-        frame = await window.async_get_frame()
-        frame.size = Size(*layout["size"])
-        await window.async_set_frame(frame)
-    except Exception:
-        warnings.append("iTerm2 could not restore the saved window size.")
-
     restored: dict[str, Session] = {}
-    tab: Tab | None = window.tabs[0]
-    for index, saved_tab in enumerate(tabs):
+    for index, saved_tab in enumerate(tabs, start=len(window.tabs)):
         root = saved_tab["root"]
-        if index:
-            tab = await window.async_create_tab(
-                profile_customizations=profiles[next(panes(root))["id"]]
-            )
+        tab = await window.async_create_tab(
+            index=index, profile_customizations=profiles[next(panes(root))["id"]]
+        )
         if tab is None or not tab.sessions:
-            raise LayoutError("iTerm2 could only restore part of the layout. Check the new window.")
+            raise LayoutError("iTerm2 could not open a saved tab in this window.")
         await fill_split(root, tab.sessions[0], profiles, restored)
         if is_split(root):
             for pane in panes(root):

@@ -4,6 +4,7 @@ import asyncio
 import json
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -656,6 +657,41 @@ class TestAgentMonitorServer:
         assert json.loads(response.text) == {"closed": 2, "total": 2}
         assert close.await_args.kwargs["sessions"] == ["a", "c"]
         await asyncio.gather(*server._detached_tasks)
+
+    async def test_custom_groups_survive_monitor_restart(self, tmp_path: Path) -> None:
+        sidebar = tmp_path / "sidebar.json"
+        server = AgentMonitorServer(connection=None)  # type: ignore[arg-type]
+        server._load_sidebar(sidebar)
+        rows = [{"id": i, "root_repo": "~/project"} for i in ("a", "b")]
+        server._scan_sessions = AsyncMock(return_value=rows)
+        await server._handle_sessions(None)
+
+        for change in (
+            {"action": "create", "sessions": ["a", "b"], "name": "Review", "color": "#79b8f3"},
+            {"action": "reorder", "session": "b", "target": "session:a", "before": True},
+        ):
+            response = await server._handle_group(SimpleNamespace(
+                content_type="application/json", json=AsyncMock(return_value=change),
+            ))
+            assert response.status == 204
+        assert sidebar.stat().st_mode & 0o777 == 0o600
+        await asyncio.gather(*server._detached_tasks)
+
+        restarted = AgentMonitorServer(connection=None)  # type: ignore[arg-type]
+        restarted._load_sidebar(sidebar)
+        restarted._sessions_by_id = {i: SimpleNamespace() for i in ("a", "b")}
+        restarted._scan_sessions = AsyncMock(side_effect=[
+            [rows[0], {"id": "b", "root_repo": ""}], rows,
+        ])
+        await restarted._handle_sessions(None)
+        snapshot = json.loads((await restarted._handle_sessions(None, force=True)).text)
+        displayed = [
+            (r["group"]["name"], r["group"]["color"], r["group_position"]) for r in snapshot
+        ]
+        assert displayed == [
+            ("Review", "#79b8f3", 1), ("Review", "#79b8f3", 0),
+        ]
+        await asyncio.gather(*restarted._detached_tasks)
 
     @pytest.mark.parametrize("native_tmux_window_id", [None, "-1"])
     async def test_group_pane_move_requires_native_confirmation(

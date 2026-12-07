@@ -11,7 +11,8 @@ import time
 import weakref
 from collections.abc import Callable, Coroutine
 from itertools import pairwise
-from typing import Any
+from pathlib import Path
+from typing import Any, TypedDict
 from urllib.parse import urlencode
 from uuid import uuid4
 
@@ -38,14 +39,16 @@ from iterm_agents.layouts import (
     LayoutError,
     Pane,
     capture_tree,
+    layout_path,
     load_layout,
     pane_profile,
     panes,
     parse_resume_hint,
-    restore_window,
+    restore_tabs,
     resume_command,
     resume_in_pane,
     save_layout,
+    write_json,
 )
 from iterm_agents.models import AgentInfo, AgentState, AgentType, GitInfo, SessionGroup, SessionRow
 from iterm_agents.recovery import register_panel
@@ -62,6 +65,12 @@ DEFAULT_PORT = 0
 
 _SHOW_TOOLBELT_ID = iterm2.mainmenu.MainMenu.Toolbelt.SHOW_TOOLBELT.value.identifier
 _HOME_DIR = os.path.expanduser("~")
+
+
+class SidebarState(TypedDict):
+    groups: dict[str, SessionGroup]
+    memberships: dict[str, str]
+    order: list[tuple[str, str, list[str]]]
 
 
 def _resolve_bound_port(addresses: list[object]) -> int:
@@ -143,11 +152,11 @@ class AgentMonitorServer:
         self._groups: dict[str, SessionGroup] = {}
         self._session_group_ids: dict[str, str] = {}
         self._item_order: dict[tuple[str, str], list[str]] = {}
+        self._sidebar_path: Path | None = None
         self._closing_sessions: set[str] = set()
         self._moving_group_pane = False
         self._layout_lock = asyncio.Lock()
         self._layout_dialog_windows: set[str] = set()
-        self._pending_layout_groups: set[str] = set()
         self._cursor_footer: dict[str, tuple[str, float]] = {}
         self._scan_lock = asyncio.Lock()
         self._scan_rpc_gate = asyncio.Semaphore(self._SCAN_RPC_CONCURRENCY)
@@ -194,6 +203,7 @@ class AgentMonitorServer:
 
     async def start(self) -> None:
         """Start HTTP, register the Agents tool, and open every toolbelt."""
+        self._load_sidebar(layout_path().with_name("sidebar.json"))
         app = web.Application()
         app.router.add_get("/", self._handle_index)
         app.router.add_get("/api/sessions", self._handle_sessions)
@@ -883,19 +893,15 @@ class AgentMonitorServer:
             if (row.get("root_repo", ""), "") in self._item_order:
                 row["sidebar_position"] = positions[self._sidebar_key(row, group)]
         if fresh:
-            # A newly restored shell may report its repo only after the first scan.
+            # A live pane may report its repo only after the first scan.
             known_repos = {row["id"] for row in sessions if row.get("root_repo")}
-            self._pending_layout_groups.intersection_update(self._sessions_by_id)
-            self._pending_layout_groups.difference_update(known_repos, live_memberships)
-            for session_id in self._pending_layout_groups:
-                if session_id in self._session_group_ids:
-                    live_memberships[session_id] = self._session_group_ids[session_id]
+            pending = (self._session_group_ids.keys() & self._sessions_by_id.keys()) - known_repos
+            live_memberships.update((i, self._session_group_ids[i]) for i in pending)
+            groups_changed = live_memberships != self._session_group_ids
             self._session_group_ids = live_memberships
             self._prune_groups()
             pending_roots = {
-                self._groups[live_memberships[session_id]]["root_repo"]
-                for session_id in self._pending_layout_groups
-                if session_id in live_memberships
+                self._groups[live_memberships[session_id]]["root_repo"] for session_id in pending
             }
             self._item_order = {
                 scope: (
@@ -904,6 +910,8 @@ class AgentMonitorServer:
                 for scope in self._item_order
                 if scope in sidebar_items or scope[0] in pending_roots
             }
+            if groups_changed:
+                self._save_sidebar()
         # Cached rows can predate a new window. Their absence is not evidence
         # that its confirmed binding is invalid; use the native window snapshot.
         owner = "unknown"
@@ -1229,7 +1237,6 @@ class AgentMonitorServer:
             }
             for session_id in ids:
                 self._session_group_ids[session_id] = group_id
-            self._pending_layout_groups.update(ids)
             self._item_order[(root, group_id)] = [f"session:{session_id}" for session_id in ids]
             repo_order = order.setdefault((root, ""), [])
             repo_order.append(f"group:{group_id}")
@@ -1296,7 +1303,7 @@ class AgentMonitorServer:
             except Exception as error:
                 print(f"iterm-agents: layout {action} failed ({type(error).__name__})", flush=True)
                 message = (
-                    "iTerm2 could only restore part of the layout. Check for a new window or tab."
+                    "iTerm2 could only restore part of the layout. Check the tabs in this window."
                     if action in ("restore", "resume")
                     else "Could not read or save the layout. Try again."
                 )
@@ -1306,7 +1313,7 @@ class AgentMonitorServer:
     async def _edit_layout(self, action: str, data: dict[str, Any]) -> dict[str, Any]:
         window_id = data.get("window")
         window: iterm2.window.Window | None = None
-        if action in ("inspect", "save", "resume"):
+        if action in ("inspect", "save", "restore", "resume"):
             app = await iterm2.app.async_get_app(self.connection)
             if app is None or not isinstance(window_id, str):
                 raise LayoutError("Connect this Agents panel to its terminal window and try again.")
@@ -1405,19 +1412,21 @@ class AgentMonitorServer:
                 path = _HOME_DIR
             profiles[pane["id"]] = pane_profile(path)
 
+        assert window is not None
         if action == "resume":
-            assert window is not None
             tab = await window.async_create_tab(profile_customizations=profiles[selected[0]])
             if tab is None or not tab.sessions:
                 raise LayoutError("iTerm2 could not create a tab for the conversation.")
             restored = {selected[0]: tab.sessions[0]}
         else:
-            restored = await restore_window(self.connection, snapshot, profiles, warnings)
+            restored = await restore_tabs(window, snapshot, profiles, warnings)
             async with self._scan_lock:
                 app = await iterm2.app.async_get_app(self.connection)
                 if app is not None:
                     self._index_layout(app)
                 self._restore_layout_groups(snapshot["groups"], restored)
+                if not self._save_sidebar():
+                    warnings.append("Could not save custom groups for the next monitor restart.")
 
         outcomes = await asyncio.gather(*(
             resume_in_pane(self.connection, restored[i], conversations[i]) for i in selected
@@ -1430,6 +1439,42 @@ class AgentMonitorServer:
                 warnings.append(outcome)
         self._spawn_detached(self._refresh_sessions(force=True))
         return {"warnings": warnings}
+
+    def _load_sidebar(self, path: Path) -> None:
+        self._sidebar_path = path
+        try:
+            saved: SidebarState = json.loads(path.read_text())
+            groups = saved["groups"]
+            if not isinstance(groups, dict) or any(
+                not isinstance(group, dict) or not all(
+                    isinstance(group.get(key), str) for key in ("id", "root_repo", "name", "color")
+                )
+                for group in groups.values()
+            ):
+                raise ValueError("Invalid saved groups")
+            memberships = {i: group for i, group in saved["memberships"].items() if group in groups}
+            order = {(root, group): items for root, group, items in saved["order"]}
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            print(f"iterm-agents: sidebar state load failed ({type(error).__name__})", flush=True)
+        else:
+            self._groups, self._session_group_ids, self._item_order = groups, memberships, order
+
+    def _save_sidebar(self) -> bool:
+        if self._sidebar_path is None:
+            return True
+        state: SidebarState = {
+            "groups": self._groups,
+            "memberships": self._session_group_ids,
+            "order": [(root, group, items) for (root, group), items in self._item_order.items()],
+        }
+        try:
+            write_json(self._sidebar_path, state)
+        except OSError as error:
+            print(f"iterm-agents: sidebar state save failed ({type(error).__name__})", flush=True)
+            return False
+        return True
 
     def _prune_groups(self) -> None:
         used = set(self._session_group_ids.values())
@@ -1684,6 +1729,8 @@ class AgentMonitorServer:
 
         self._prune_groups()
         self._spawn_detached(self._broadcast_sse("sessions-changed"))
+        if not self._save_sidebar():
+            raise web.HTTPInsufficientStorage(text="Could not save groups for the next restart.")
         if pane_moved is not None:
             return web.json_response({"moved": pane_moved})
         return web.Response(status=204)

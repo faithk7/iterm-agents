@@ -3,7 +3,7 @@
 import shlex
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, call
 
 import iterm2
 import pytest
@@ -136,3 +136,72 @@ async def test_layout_dialog_uses_owning_window(monkeypatch: pytest.MonkeyPatch)
         "http://127.0.0.1:9000/layout?window=%2Bsource+window&mode=save", frame
     )
     assert not server._layout_dialog_windows
+
+
+async def test_restore_adds_all_saved_tabs_to_the_panel_window(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    first, second, shell = [
+        {"id": name, "title": name, "path": str(tmp_path), "size": [80, 24], "conversation": convo}
+        for name, convo in (
+            ("first", {"agent": "devin", "reference": "first"}),
+            ("second", {"agent": "claude", "reference": "second"}),
+            ("shell", None),
+        )
+    ]
+    snapshot = {
+        "id": "saved", "size": [800, 600], "active_tab": 0,
+        "groups": [{
+            "name": "Review", "color": "#79b8f3", "root_repo": str(tmp_path),
+            "members": ["second", "first"],
+        }],
+        "tabs": [
+            {"root": {"vertical": True, "children": [first, second]}, "active": "second"},
+            {"root": shell, "active": "shell"},
+        ],
+    }
+    monkeypatch.setattr("iterm_agents.server.load_layout", lambda: snapshot)
+    restored_first = SimpleNamespace(session_id="new-first", async_activate=AsyncMock())
+    restored_second = SimpleNamespace(session_id="new-second", async_activate=AsyncMock())
+    restored_shell = SimpleNamespace(async_activate=AsyncMock())
+    restored_first.async_split_pane = AsyncMock(return_value=restored_second)
+    split_tab = SimpleNamespace(sessions=[restored_first], async_update_layout=AsyncMock())
+    shell_tab = SimpleNamespace(sessions=[restored_shell])
+    create_tab = AsyncMock(side_effect=[split_tab, shell_tab])
+    window = SimpleNamespace(
+        tabs=[object()], async_create_tab=create_tab,
+    )
+    other_window = SimpleNamespace(async_create_tab=AsyncMock())
+    app = SimpleNamespace(current_window=other_window, get_window_by_id={"owner": window}.get)
+    monkeypatch.setattr(iterm2.app, "async_get_app", AsyncMock(return_value=app))
+    create_window = AsyncMock()
+    monkeypatch.setattr(iterm2.Window, "async_create", create_window)
+    resume = AsyncMock(return_value="")
+    monkeypatch.setattr("iterm_agents.server.resume_in_pane", resume)
+    server = AgentMonitorServer(connection=None)  # type: ignore[arg-type]
+    sidebar = tmp_path / "sidebar.json"
+    server._load_sidebar(sidebar)
+    monkeypatch.setattr(server, "_index_layout", lambda _app: None)
+    monkeypatch.setattr(server, "_refresh_sessions", AsyncMock())
+
+    result = await server._edit_layout("restore", {
+        "window": "owner", "layout": "saved", "selected": ["first", "second"],
+    })
+
+    assert result == {"warnings": []}
+    assert [created.kwargs["index"] for created in create_tab.await_args_list] == [1, 2]
+    create_window.assert_not_awaited()
+    other_window.async_create_tab.assert_not_awaited()
+    restored_first.async_split_pane.assert_awaited_once()
+    split_tab.async_update_layout.assert_awaited_once()
+    assert restored_second.async_activate.await_args == call()
+    assert resume.await_args_list == [
+        call(None, restored_first, first), call(None, restored_second, second),
+    ]
+    restarted = AgentMonitorServer(connection=None)  # type: ignore[arg-type]
+    restarted._load_sidebar(sidebar)
+    (group,) = restarted._groups.values()
+    assert group["name"] == "Review"
+    assert restarted._item_order[(str(tmp_path), group["id"])] == [
+        "session:new-second", "session:new-first",
+    ]

@@ -81,9 +81,13 @@ int main(int argc, char **argv) {
     return binary
 
 
-@pytest.mark.parametrize("mode", ["save", "resume"])
-async def test_layout_picker_in_separate_webview(webkit_probe: Path, mode: str) -> None:
-    """Only selected conversations leave the dialog, including pasted resume hints."""
+@pytest.mark.parametrize(
+    ("mode", "resume_all"), [("save", False), ("resume", False), ("resume", True)],
+)
+async def test_layout_picker_in_separate_webview(
+    webkit_probe: Path, mode: str, resume_all: bool,
+) -> None:
+    """The dialog submits pasted resume hints or the requested saved conversations."""
     server = AgentMonitorServer(connection=None)  # type: ignore[arg-type]
     requests = []
     panes = [
@@ -100,9 +104,10 @@ async def test_layout_picker_in_separate_webview(webkit_probe: Path, mode: str) 
         if action == "load":
             return {"layout": {
                 "id": "saved", "panes": 2, "groups": 1,
-                "conversations": [{
-                    **panes[1], "conversation": {"agent": "claude", "reference": "Named session"},
-                }],
+                "conversations": [
+                    {**panes[0], "conversation": {"agent": "devin", "reference": "raft"}},
+                    {**panes[1], "conversation": {"agent": "claude", "reference": "Named session"}},
+                ],
             }}
         return {"warnings": []}
 
@@ -171,8 +176,12 @@ async function waitFor(condition, message) {
     await waitFor(() => button('Restore with selected conversations'), 'restore choices');
     check(!dialog.querySelector('input:checked'), 'restore choices are unchecked');
     check(dialog.clientWidth >= 500 && dialog.scrollWidth === dialog.clientWidth, 'wide picker');
-    dialog.querySelector('input[type=checkbox]').click();
-    press('Restore with selected conversations', 'Restoring layout…');
+    if (params.has('all')) {
+      press('Resume all', 'Restoring layout…');
+    } else {
+      dialog.querySelectorAll('input[type=checkbox]')[1].click();
+      press('Restore with selected conversations', 'Restoring layout…');
+    }
     await waitFor(() => !dialog.open, 'restore');
   }
   window.webkit.messageHandlers.result.postMessage('DONE layouts worked');
@@ -191,7 +200,8 @@ async function waitFor(condition, message) {
     await site.start()
     server.port = runner.addresses[0][1]
     process = await asyncio.create_subprocess_exec(
-        str(webkit_probe), server.url + f"?mode={mode}&window=w1", "540",
+        str(webkit_probe), server.url + f"?mode={mode}&window=w1" + ("&all" if resume_all else ""),
+        "540",
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
     try:
@@ -205,7 +215,8 @@ async function waitFor(condition, message) {
             {"action": "save", "window": "w1", "hints": {"two": "claude --resume 'Named session'"}},
         ] if mode == "save" else [
             {"action": "load", "window": "w1"},
-            {"action": "restore", "window": "w1", "layout": "saved", "selected": ["two"]},
+            {"action": "restore", "window": "w1", "layout": "saved",
+             "selected": ["one", "two"] if resume_all else ["two"]},
         ])
     finally:
         if process.returncode is None:

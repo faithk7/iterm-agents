@@ -351,7 +351,8 @@ LAYOUT_DIALOG_HTML = """<!DOCTYPE html>
         }
         const panes = layout.panes + (layout.panes === 1 ? ' saved pane' : ' saved panes');
         const groups = layout.groups + (layout.groups === 1 ? ' custom group' : ' custom groups');
-        description.textContent = layout.groups ? panes + ' · ' + groups : panes;
+        description.textContent = `Open in this window · ${panes}`;
+        if (layout.groups) description.textContent += ` · ${groups}`;
         const choices = layout.conversations.map(pane => (
           {id: pane.id, check: layoutChoice(pane)}
         ));
@@ -373,6 +374,7 @@ LAYOUT_DIALOG_HTML = """<!DOCTYPE html>
             if (ids.length) restore('restore', ids);
             else layoutStatus('Select the conversations you want to resume.');
           }]);
+          actions.push(['Resume all', () => restore('restore', choices.map(pane => pane.id))]);
         }
         layoutActions(actions);
       });

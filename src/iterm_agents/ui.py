@@ -1085,7 +1085,9 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
           message = result.data.moved ? 'Pane moved.' : 'Pane is already in that position.';
         }
       } catch (error) {
-        if (closing) {
+        if (error.status === 507) {
+          message = 'Changes applied. Could not save them for the next restart.';
+        } else if (closing) {
           message = error.status === 409
             ? `${change.group ? 'Group' : 'Selection'} changed or is closing. Check its sessions and try again.`
             : 'Could not confirm the close result. Check which sessions are still open.';
