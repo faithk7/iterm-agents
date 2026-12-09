@@ -798,3 +798,95 @@ assert.ok(element('count').textContent.includes('0 done'));
         check=True,
         timeout=10,
     )
+
+
+def test_group_colors_avoid_duplicates_and_adjacent_matches() -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is needed to exercise the panel JavaScript")
+    script = AGENT_MONITOR_HTML.split("<script>", 1)[1].split("</script>", 1)[0]
+    subprocess.run(
+        [
+            node,
+            "-e",
+            r"""
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const script = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+const elements = new Map();
+const element = id => {
+  if (!elements.has(id)) elements.set(id, {
+    value: '', innerHTML: '', hidden: false, textContent: '', dataset: {},
+    style: {setProperty() {}}, addEventListener() {}, setAttribute() {},
+    focus() {}, select() {},
+  });
+  return elements.get(id);
+};
+const context = vm.createContext({
+  document: {
+    styleSheets: [], hasFocus: () => true, addEventListener() {},
+    querySelectorAll: () => [], querySelector: () => null,
+    createElement: () => ({style: {setProperty() {}}, dataset: {}, addEventListener() {}}),
+    getElementById: element,
+  },
+  window: {name: 'iterm-agents:window:w1', location: {protocol: 'http:', host: 'panel'},
+    addEventListener() {}, innerWidth: 260, innerHeight: 900},
+  AbortController, clearTimeout() {}, setInterval() {}, setTimeout() {},
+  WebSocket: class { close() {} },
+  fetch: () => new Promise(() => {}),
+});
+vm.runInContext(script, context);
+
+const palette = vm.runInContext('groupColors', context);
+assert.ok(palette.length >= 12, 'expanded palette provides plenty of distinct group colors');
+const hexes = palette.map(([, c]) => c);
+assert.equal(new Set(hexes).size, hexes.length, 'palette colors must all be unique');
+for (const hex of hexes) assert.match(hex, /^#[0-9a-f]{6}$/);
+
+// Simulate a repo where groups were deleted/recolored, leaving gaps in palette usage.
+vm.runInContext(`
+  allSessions = [
+    {id: 's1', root_repo: '/repo-a', sidebar_position: 0,
+     group: {id: 'g1', name: 'A', color: groupColors[3][1]}},
+    {id: 's2', root_repo: '/repo-a', sidebar_position: 1,
+     group: {id: 'g2', name: 'B', color: groupColors[2][1]}},
+    {id: 's3', root_repo: '/repo-a', sidebar_position: 2,
+     group: {id: 'g3', name: 'C', color: groupColors[5][1]}},
+    {id: 's4', root_repo: '/repo-a', sidebar_position: 3},
+    {id: 's5', root_repo: '/repo-b', sidebar_position: 0},
+  ];
+`, context);
+const usedInA = new Set([hexes[3], hexes[2], hexes[5]]);
+const pickedA = vm.runInContext("nextGroupColor('/repo-a', 's4')", context);
+assert.ok(!usedInA.has(pickedA), 'new group in repo must pick an unused color');
+assert.equal(pickedA, hexes[0]);
+
+// A new group in another repo prefers a color not yet used globally either.
+vm.runInContext(`
+  allSessions[3].group = {id: 'g4', name: 'D', color: '${pickedA}'};
+`, context);
+const pickedB = vm.runInContext("nextGroupColor('/repo-b', 's5')", context);
+assert.notEqual(pickedB, pickedA, 'other repo avoids repeating a color already used elsewhere');
+assert.equal(pickedB, hexes[1]);
+
+// When all palette colors are already used in a repo, avoid immediate neighbor colors.
+vm.runInContext(`
+  allSessions = groupColors.map(([, color], index) => ({
+    id: 'g-' + index,
+    root_repo: '/full',
+    sidebar_position: index < 1 ? index : index + 1,
+    group: {id: 'grp-' + index, name: 'G' + index, color},
+  }));
+  allSessions.push({id: 'between', root_repo: '/full', sidebar_position: 1});
+`, context);
+const pickedBetween = vm.runInContext("nextGroupColor('/full', 'between')", context);
+assert.notEqual(pickedBetween, hexes[0], 'must not match neighbor above');
+assert.notEqual(pickedBetween, hexes[1], 'must not match neighbor below');
+""",
+        ],
+        input=json.dumps(script),
+        text=True,
+        capture_output=True,
+        check=True,
+        timeout=10,
+    )

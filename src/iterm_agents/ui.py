@@ -300,6 +300,9 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
     color: #9da5b4;
   }
   .ctx-item:hover::before, .ctx-item:focus-visible::before { color: #fff; }
+  .ctx-item[data-swatch]::before,
+  .ctx-item[data-swatch]:hover::before,
+  .ctx-item[data-swatch]:focus-visible::before { color: var(--swatch); }
   .ctx-message {
     max-width: 215px;
     padding: 6px 12px;
@@ -681,8 +684,10 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
     let dropTarget = null;
     let dropStyle = '';
     const groupColors = [
-      ['Blue', '#79b8f3'], ['Green', '#71c9a2'], ['Purple', '#c1a0ec'],
-      ['Orange', '#f1ad79'], ['Pink', '#eaa1c5'], ['Yellow', '#e2c477'],
+      ['Blue', '#79b8f3'], ['Orange', '#f1ad79'], ['Green', '#71c9a2'],
+      ['Purple', '#c1a0ec'], ['Yellow', '#e2c477'], ['Pink', '#eaa1c5'],
+      ['Teal', '#5bc8d8'], ['Coral', '#f08383'], ['Lime', '#aad96c'],
+      ['Fuchsia', '#e88be6'], ['Indigo', '#909ff8'], ['Slate', '#b5bfc9'],
     ];
     const sessionsPanel = document.getElementById('sessions');
     const repoToggle = document.getElementById('toggle-repositories');
@@ -939,14 +944,66 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
       if (session) pickGroup([session], x, y);
     }
 
+    function nextGroupColor(repo, anchorId) {
+      const repoCounts = new Map();
+      const globalCounts = new Map();
+      const seenGroups = new Set();
+      for (const s of allSessions) {
+        if (!s.group || seenGroups.has(s.group.id)) continue;
+        seenGroups.add(s.group.id);
+        const color = s.group.color;
+        globalCounts.set(color, (globalCounts.get(color) || 0) + 1);
+        if ((s.root_repo || '') === repo)
+          repoCounts.set(color, (repoCounts.get(color) || 0) + 1);
+      }
+      const repoItems = itemsInRepo(repo);
+      const anchorIndex = repoItems.findIndex(([, rows]) =>
+        rows.some(s => s.id === anchorId));
+      const adjacent = new Set();
+      if (anchorIndex >= 0) {
+        for (let i = anchorIndex; i >= 0; i--) {
+          if (repoItems[i][1][0].group) {
+            adjacent.add(repoItems[i][1][0].group.color);
+            break;
+          }
+        }
+        for (let i = anchorIndex + 1; i < repoItems.length; i++) {
+          if (repoItems[i][1][0].group) {
+            adjacent.add(repoItems[i][1][0].group.color);
+            break;
+          }
+        }
+      }
+      let bestColor = groupColors[0][1];
+      let bestScore = null;
+      for (const [, color] of groupColors) {
+        const score = [
+          repoCounts.get(color) || 0,
+          adjacent.has(color) ? 1 : 0,
+          globalCounts.get(color) || 0,
+        ];
+        if (!bestScore ||
+            score[0] < bestScore[0] ||
+            (score[0] === bestScore[0] && (
+              score[1] < bestScore[1] ||
+              (score[1] === bestScore[1] && score[2] < bestScore[2])
+            ))) {
+          bestScore = score;
+          bestColor = color;
+        }
+      }
+      return bestColor;
+    }
+
     function pickGroup(sessions, x, y) {
       const ids = sessions.map(s => s.id);
-      const groups = itemsInRepo(sessions[0].root_repo || '')
+      const repo = sessions[0].root_repo || '';
+      const groups = itemsInRepo(repo)
         .map(([, rows]) => rows[0].group).filter(Boolean);
       const items = [['New group…', () => openTextEditor(
         sessionCard(ids[0]), '', 'Group name', name => {
           if (name) editGroup({action: 'create', sessions: ids, name,
-            color: groupColors[groups.length % groupColors.length][1]});
+            color: nextGroupColor(repo, ids[0])});
         })]];
       for (const group of groups) {
         if (sessions.some(s => s.group?.id !== group.id))
@@ -993,7 +1050,7 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
           if (name) editGroup({action: 'rename', group: id, name});
         })],
         ['Change color…', () => openMenu(groupColors.map(([name, color]) =>
-          [name, () => editGroup({action: 'recolor', group: id, color})]), x, y)],
+          [name, () => editGroup({action: 'recolor', group: id, color}), color]), x, y)],
       ];
       addReorderActions(items, itemsInOrder.map(([key]) => key), `group:${id}`, {group: id});
       items.push(confirmItem('Ungroup sessions',
@@ -1033,13 +1090,17 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
         menu.setAttribute('role', 'group');
         menu.setAttribute('aria-label', message);
       }
-      for (const [label, action] of items) {
+      for (const [label, action, swatch] of items) {
         const item = document.createElement('button');
         item.type = 'button';
         item.className = 'ctx-item';
         item.textContent = label;
-        const icon = menuIcons.find(([re]) => re.test(label))?.[1];
+        const icon = swatch ? '●' : menuIcons.find(([re]) => re.test(label))?.[1];
         if (icon) item.dataset.icon = icon;
+        if (swatch) {
+          item.dataset.swatch = '';
+          item.style.setProperty('--swatch', swatch);
+        }
         item.addEventListener('click', (e) => {
           e.stopPropagation();
           closeCtxMenu();
