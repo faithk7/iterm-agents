@@ -1627,7 +1627,9 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
       loadSessions();
     }
     setInterval(pollSessions, 1000);
+    let frameRequestedAt = null;
     document.addEventListener('visibilitychange', () => {
+      frameRequestedAt = null;
       if (!document.hidden) pollSessions();
     });
 
@@ -1692,12 +1694,17 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
       es.addEventListener('sessions-changed', () => {
         if (eventsSource === es) loadSessions();
       });
-      // Application acknowledgements establish JS responsiveness, not GPU
-      // health. Hidden/suspended pages are never assumed to be broken.
+      // WebKit can keep handling messages while frame callbacks are stalled.
       es.addEventListener('health-check', () => {
         if (eventsSource !== es) return;
+        const now = performance.now();
+        if (!document.hidden && frameRequestedAt === null) {
+          frameRequestedAt = now;
+          requestAnimationFrame(() => { frameRequestedAt = null; });
+        }
         es.socket.send(JSON.stringify({
           event: 'panel-health', visible: !document.hidden,
+          frame_wait_ms: frameRequestedAt === null ? 0 : Math.round(now - frameRequestedAt),
           busy: !!(pointerDown || labelEditorOpen || ctxMenu || dragging ||
             document.getElementById('search').value),
           data_age_ms: lastSuccessfulPollAt ? Date.now() - lastSuccessfulPollAt : null,

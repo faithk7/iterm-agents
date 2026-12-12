@@ -68,13 +68,15 @@ same blocked directory. A freshness header drives the panel's paused indicator.
 
 Keyboard, focus, and panel-health monitors run under bounded retry backoff.
 The panel-health monitor exchanges application acknowledgements every 15
-seconds. It can rebuild a previously responsive, confirmed active panel after
-60 seconds without acknowledgement, respecting hidden Toolbelts, active edits,
-sleep/wake grace periods, and a five-minute recovery cooldown. It measures
-JavaScript responsiveness, not GPU painting. No system-log polling is involved.
+seconds. Visible panels request one animation frame per probe and report how
+long a pending callback has waited. A missing acknowledgement or frame callback
+for over 60 seconds triggers a second check before rebuilding an active panel.
+The checks respect hidden Toolbelts, active edits, sleep/wake grace periods,
+and a five-minute recovery cooldown. Frame callbacks cannot confirm GPU output.
 Tool registration is global, so a rebuild can replace every Agents view.
 
-`recovery.py` shares tool registration between the server and `--reload-panel`.
+`recovery.py` shares tool registration between the server, the terminal context
+menu action **Reload Agents Panel**, and `--reload-panel`.
 The CLI discovers and verifies the local monitor through a per-user runtime
 file and bypasses the monitor's single-instance lock. Rebuilding views leaves
 backend groups, labels, and completion state intact, but resets view-local search and

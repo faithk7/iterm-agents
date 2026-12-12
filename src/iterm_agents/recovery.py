@@ -10,7 +10,10 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import iterm2.capabilities
 import iterm2.connection
+import iterm2.notifications
+import iterm2.registration
 import iterm2.tool
 from aiohttp import ClientSession, ClientTimeout
 
@@ -50,6 +53,28 @@ async def register_panel(
         ),
         timeout=10,
     )
+
+
+async def register_reload_menu(connection: iterm2.connection.Connection, url: str) -> None:
+    """Keep manual recovery reachable from the terminal when the WebView is blank."""
+
+    @iterm2.registration.ContextMenuProviderRPC  # type: ignore[untyped-decorator]
+    async def reload_agents_panel() -> None:
+        await register_panel(connection, url, rebuild=True)
+
+    try:
+        await asyncio.wait_for(
+            reload_agents_panel.async_register(
+                connection, "Reload Agents Panel", "dev.iterm-agents.reload"
+            ),
+            timeout=10,
+        )
+    except (
+        iterm2.capabilities.AppVersionTooOld,
+        iterm2.notifications.SubscriptionException,
+        asyncio.TimeoutError,
+    ) as error:
+        print(f"iterm-agents: reload menu unavailable ({type(error).__name__})")
 
 
 async def reload_panel(connection: iterm2.connection.Connection) -> None:

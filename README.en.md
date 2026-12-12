@@ -259,8 +259,8 @@ focused group header. `Escape` closes a menu or returns to search.
 
 ## Troubleshooting
 
-If the Agents sidebar is blank or frozen while the monitor is running, rebuild
-its panels without restarting your terminal sessions:
+If the Agents sidebar is blank or frozen, right-click in a terminal pane and
+choose **Reload Agents Panel**. You can also rebuild the panels from the shell.
 
 ```bash
 uv run iterm-agents --reload-panel
@@ -274,12 +274,12 @@ for the recovery command to discover its address.
 
 Requests have an eight-second deadline and failed refreshes retry with backoff.
 The panel keeps its last good cards and shows **Updates paused** when data is
-stale. A lightweight JavaScript health check runs every 15 seconds; a confirmed
-visible, active panel that stops acknowledging it can be rebuilt after 60
-seconds, with a five-minute cooldown. Hidden panels, active searches/edits, and
-sleep/wake grace periods suppress automatic recovery. JavaScript health cannot
-detect every GPU rendering failure; use `--reload-panel` if the sidebar remains
-blank. Local `/api/diagnostics` reports scan freshness, monitor state, and panel
+stale. Every 15 seconds the monitor checks for JavaScript responses and WebKit
+animation frames. If either stalls for over a minute in the active, visible
+panel, the monitor confirms the stall before rebuilding. A five-minute cooldown,
+hidden panels, active searches or edits, and sleep/wake grace periods limit
+automatic recovery. WebKit can still report frames while the panel looks blank.
+Local `/api/diagnostics` reports scan freshness, monitor state, and panel
 responsiveness without terminal text.
 
 | Symptom | What to check |

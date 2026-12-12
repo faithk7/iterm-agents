@@ -42,19 +42,40 @@ async def test_reload_rejects_stale_or_nonlocal_discovery(tmp_path, monkeypatch)
     register.assert_not_awaited()
 
 
+async def test_native_menu_rebuilds_without_a_panel_connection(monkeypatch):
+    register = AsyncMock()
+    monkeypatch.setattr(recovery, "register_panel", register)
+    menu = AsyncMock()
+
+    def provider(callback):
+        menu.callback = callback
+        return menu
+
+    monkeypatch.setattr(recovery.iterm2.registration, "ContextMenuProviderRPC", provider)
+    await recovery.register_reload_menu("connection", "url")
+    menu.async_register.assert_awaited_once_with(
+        "connection", "Reload Agents Panel", "dev.iterm-agents.reload"
+    )
+    await menu.callback()
+    register.assert_awaited_once_with("connection", "url", rebuild=True)
+
+
 def stalled_panel(server, *, visible=True, busy=False):
     client = web.WebSocketResponse()
     server._sse_clients.add(client)
     server._sse_window_ids[client] = "w1"
     server._panel_health[client] = {
-        "seen": 900.0, "visible": visible, "busy": busy, "data_age_ms": 0,
+        "seen": 900.0, "visible": visible, "busy": busy, "data_age_ms": 0, "frame_wait_ms": 0,
     }
     return client
 
 
-async def test_watchdog_rebuilds_confirmed_stalled_owner_with_cooldown(monkeypatch):
+@pytest.mark.parametrize("stall", ["javascript", "frames"])
+async def test_watchdog_rebuilds_confirmed_stalled_owner_with_cooldown(monkeypatch, stall):
     server = AgentMonitorServer(connection=None)
     client = stalled_panel(server)
+    if stall == "frames":
+        server._panel_health[client].update(seen=999.0, frame_wait_ms=75000)
     server._current_window_id = AsyncMock(return_value="w1")
     monkeypatch.setattr(
         "iterm_agents.server.iterm2.mainmenu.MainMenu.async_get_menu_item_state",
@@ -102,7 +123,9 @@ async def test_health_acknowledgement_tracks_js_without_terminal_content():
     app.router.add_get("/api/diagnostics", server._handle_diagnostics)
     async with TestServer(app) as site, ClientSession() as http:
         socket = await http.ws_connect(site.make_url("/api/ws"))
-        await socket.send_json({"event": "panel-health", "visible": True, "data_age_ms": 42})
+        await socket.send_json({
+            "event": "panel-health", "visible": True, "data_age_ms": 42, "frame_wait_ms": 17,
+        })
         # Same WebSocket response after processing the preceding ack establishes ordering.
         await socket.ping()
         for _ in range(20):
@@ -114,7 +137,10 @@ async def test_health_acknowledgement_tracks_js_without_terminal_content():
         assert len(data["panels"]) == 1
         assert data["panels"][0]["visible"] is True
         assert data["panels"][0]["data_age_ms"] == 42
-        assert set(data["panels"][0]) == {"visible", "data_age_ms", "js_age_seconds"}
+        assert data["panels"][0]["frame_wait_ms"] == 17
+        assert set(data["panels"][0]) == {
+            "visible", "data_age_ms", "js_age_seconds", "frame_wait_ms",
+        }
         await socket.close()
 
 

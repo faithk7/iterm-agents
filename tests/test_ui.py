@@ -27,6 +27,7 @@ function makePanel(savedName = '', probeRule = true) {
   const documentEvents = {};
   const requests = [];
   const sources = [];
+  const frames = [];
   const timeouts = [];
   let resolveBinding;
   let resolveInitialPoll;
@@ -58,6 +59,8 @@ function makePanel(savedName = '', probeRule = true) {
   };
   const context = vm.createContext({
     Date: class extends Date { static now() { return clock; } },
+    performance: {now: () => clock},
+    requestAnimationFrame(fn) { frames.push(fn); },
     document, window: {
       name: savedName,
       location: {protocol: 'http:', host: 'panel'},
@@ -68,6 +71,7 @@ function makePanel(savedName = '', probeRule = true) {
     WebSocket: class {
       constructor(url) { this.url = url; sources.push(this); }
       close() {this.closed = true;}
+      send(data) {this.health = JSON.parse(data);}
       emit(event, data = {}) {this.onmessage({data: JSON.stringify({event, data})});}
     },
     fetch(url) {
@@ -99,7 +103,7 @@ function makePanel(savedName = '', probeRule = true) {
     },
   });
   vm.runInContext(script, context);
-  return {context, requests, sources, timeouts, documentEvents,
+  return {context, requests, sources, timeouts, documentEvents, frames,
     bind: () => resolveBinding(), initialPoll: () => resolveInitialPoll(),
     setOwnerKey: key => { ownerKey = key; },
     probe: () => { clock += 1000; vm.runInContext('checkOwnerWindow()', context); },
@@ -110,6 +114,24 @@ function makePanel(savedName = '', probeRule = true) {
 }
 async function settle() {for (let i = 0; i < 40; i++) await Promise.resolve();}
 (async () => {
+  const panel = makePanel('iterm-agents:window:w1');
+  const socket = panel.sources.at(-1);
+  socket.emit('health-check');
+  panel.advance(75000);
+  socket.emit('health-check');
+  assert.equal(socket.health.frame_wait_ms, 75000);
+  assert.equal(panel.frames.length, 1, 'a stalled view only queues one frame');
+  panel.frames.shift()();
+  socket.emit('health-check');
+  assert.equal(socket.health.frame_wait_ms, 0);
+  panel.context.document.hidden = true;
+  panel.documentEvents.visibilitychange.forEach(fn => fn());
+  panel.advance(75000);
+  panel.context.document.hidden = false;
+  panel.documentEvents.visibilitychange.forEach(fn => fn());
+  socket.emit('health-check');
+  assert.equal(socket.health.frame_wait_ms, 0, 'hidden time cannot trigger a rebuild');
+
   const a = makePanel();
   assert.ok(!a.requests.includes('/api/panel-window'), 'loading cannot guess the owner');
   assert.equal(vm.runInContext("document.getElementById('focus-hint').hidden", a.context),

@@ -51,7 +51,7 @@ from iterm_agents.layouts import (
     write_json,
 )
 from iterm_agents.models import AgentInfo, AgentState, AgentType, GitInfo, SessionGroup, SessionRow
-from iterm_agents.recovery import register_panel
+from iterm_agents.recovery import register_panel, register_reload_menu
 from iterm_agents.screen_signals import (
     cursor_activity_signature,
     cursor_turn_is_live,
@@ -226,6 +226,7 @@ class AgentMonitorServer:
         self.port = _resolve_bound_port(runner.addresses)
 
         await register_panel(self.connection, self.url)
+        await register_reload_menu(self.connection, self.url)
 
         self._toolbelt_ready_windows.update(await self._ensure_toolbelts_visible(None))
         self._keystroke_task = asyncio.create_task(
@@ -638,6 +639,7 @@ class AgentMonitorServer:
         self._sse_window_ids[response] = request.query.get("window", "")
         self._panel_health[response] = {
             "seen": time.monotonic(),
+            "frame_wait_ms": 0,
             "visible": False,
             "busy": False,
             "data_age_ms": None,
@@ -653,8 +655,10 @@ class AgentMonitorServer:
                     continue
                 if isinstance(data, dict) and data.get("event") == "panel-health":
                     age = data.get("data_age_ms")
+                    wait = data.get("frame_wait_ms", 0)
                     self._panel_health[response] = {
                         "seen": time.monotonic(),
+                        "frame_wait_ms": wait if isinstance(wait, int) and wait >= 0 else 0,
                         "visible": data.get("visible") is True,
                         "busy": data.get("busy") is True,
                         "data_age_ms": age if isinstance(age, (int, float)) and age >= 0 else None,
@@ -682,6 +686,7 @@ class AgentMonitorServer:
             self._panel_recovery_candidate = None
             for health in self._panel_health.values():
                 health["seen"] = now
+                health["frame_wait_ms"] = 0
             return
         if now - self._last_panel_recovery < self._RECOVERY_COOLDOWN:
             return
@@ -698,7 +703,12 @@ class AgentMonitorServer:
         stalled = {
             owner
             for owner, health in panels
-            if owner and health["visible"] and now - health["seen"] > self._PANEL_TIMEOUT
+            if owner
+            and health["visible"]
+            and (
+                now - health["seen"] > self._PANEL_TIMEOUT
+                or health["frame_wait_ms"] > self._PANEL_TIMEOUT * 1000
+            )
         }
         if not stalled:
             self._panel_recovery_candidate = None
@@ -801,6 +811,7 @@ class AgentMonitorServer:
                 "panels": [
                     {
                         "js_age_seconds": now - health["seen"],
+                        "frame_wait_ms": health["frame_wait_ms"],
                         "visible": health["visible"],
                         "data_age_ms": health["data_age_ms"],
                     }
