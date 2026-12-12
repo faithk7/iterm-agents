@@ -156,6 +156,7 @@ def _is_cursor_agent(command: str) -> bool:
 # `Kimi` and the computer-use helper is `kimi-cu`; neither is this CLI.
 _EXECUTABLE_AGENT_TYPES = {
     "agy": AgentType.AGY,
+    "antigravity": AgentType.AGY,
     "claude": AgentType.CLAUDE,
     "codex": AgentType.CODEX,
     "devin": AgentType.DEVIN,

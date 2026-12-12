@@ -572,6 +572,7 @@ class TestDetectAgents:
             ("/Users/test/.local/bin/qoderclicn --resume", AgentType.QODERCN),
             ("agy", AgentType.AGY),
             ("/Users/test/.local/bin/agy --continue", AgentType.AGY),
+            ("/opt/homebrew/Caskroom/antigravity-cli/1.5.29,123/antigravity", AgentType.AGY),
         ],
     )
     def test_busy_child_agent_is_associated_with_session(

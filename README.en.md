@@ -21,7 +21,7 @@ working and which just finished, then click through to that pane.
 | Devin CLI    | `devin`                                              |
 | Kimi Code    | `kimi` / `kimi-code`                                 |
 | Qoder CN CLI | `qodercn` / `qoderclicn`                             |
-| Antigravity CLI | `agy`                                             |
+| Antigravity CLI | `agy` or `antigravity`                              |
 
 ## What you get
 
