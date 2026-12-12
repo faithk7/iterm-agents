@@ -283,8 +283,10 @@ uv run iterm-agents --reload-panel
 
 For installer users, use
 `"$HOME/.local/share/iterm-agents/venv/bin/iterm-agents" --reload-panel`.
-This resets panel searches and collapse state, while keeping the monitor's
-groups, labels, and completion marks. The monitor must have started with this version
+The monitor keeps groups, labels, and completion marks. It also restores the last
+search and collapsed sections it received from each window. These view preferences
+stay in memory until the window closes or the monitor restarts.
+The monitor must have started with this version
 for the recovery command to discover its address.
 
 Requests have an eight-second deadline and failed refreshes retry with backoff.

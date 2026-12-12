@@ -42,9 +42,8 @@ def agy_screen_shows_active_turn(screen_text: str) -> bool:
     return (
         len(lines) >= 2
         and lines[-2].startswith("──")
-        and re.match(
-            r"^(?:esc to cancel|Press up to edit queued messages)(?:\s{2,}|$)", lines[-1]
-        ) is not None
+        and re.match(r"^(?:esc to cancel|Press up to edit queued messages)(?:\s{2,}|$)", lines[-1])
+        is not None
     )
 
 

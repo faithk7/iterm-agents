@@ -9,6 +9,7 @@ import os
 import re
 import time
 import weakref
+from collections import Counter, deque
 from collections.abc import Callable, Coroutine
 from itertools import pairwise
 from pathlib import Path
@@ -99,14 +100,17 @@ async def _session_variable(session: iterm2.session.Session, name: str) -> objec
 def _panes_are_stacked(root: iterm2.session.Splitter, above_id: str, below_id: str) -> bool:
     children = root.children
     if not root.vertical and any(
-        isinstance(above, iterm2.session.Session) and above.session_id == above_id
-        and isinstance(below, iterm2.session.Session) and below.session_id == below_id
+        isinstance(above, iterm2.session.Session)
+        and above.session_id == above_id
+        and isinstance(below, iterm2.session.Session)
+        and below.session_id == below_id
         for above, below in pairwise(children)
     ):
         return True
     return any(
         _panes_are_stacked(child, above_id, below_id)
-        for child in children if isinstance(child, iterm2.session.Splitter)
+        for child in children
+        if isinstance(child, iterm2.session.Splitter)
     )
 
 
@@ -122,6 +126,8 @@ class AgentMonitorServer:
     _SCAN_CACHE_TTL = 0.9
     _SCAN_RPC_CONCURRENCY = 4
     _GIT_CACHE_TTL = 5.0
+    _GIT_BUDGET = 0.2
+    _FOCUS_TIMEOUT = 2.0
     _SCAN_TIMEOUT = 6.0
     _MONITOR_RETRY_DELAY = 1.0
     _STALE_AFTER = 15.0
@@ -147,8 +153,8 @@ class AgentMonitorServer:
         self._sse_focus_ids: weakref.WeakKeyDictionary[web.StreamResponse, str] = (
             weakref.WeakKeyDictionary()
         )
-        # Cached rows contain observations; completion and labels are added
-        # to response copies so acknowledgements also affect cached polls.
+        self._sending_focus: set[web.StreamResponse] = set()
+        # Keep observations separate so acknowledgements can update the shared display rows.
         self._session_state = SessionStateTracker()
         self._groups: dict[str, SessionGroup] = {}
         self._session_group_ids: dict[str, str] = {}
@@ -163,6 +169,12 @@ class AgentMonitorServer:
         self._scan_rpc_gate = asyncio.Semaphore(self._SCAN_RPC_CONCURRENCY)
         self._scan_cache: tuple[float, list[SessionRow]] = (0.0, [])
         self._scan_refresh_task: asyncio.Task[None] | None = None
+        self._scanner_task: asyncio.Task[None] | None = None
+        self._published: list[SessionRow] | None = None
+        self._last_change = time.monotonic()
+        self._counts: Counter[str] = Counter()
+        self._scan_ms: deque[float] = deque(maxlen=128)
+        self._activation_ms: deque[float] = deque(maxlen=128)
         # None means the window layout has not yet been observed.
         self._window_ids: set[str] | None = None
         self._toolbelt_ready_windows: set[str] = set()
@@ -173,7 +185,7 @@ class AgentMonitorServer:
         self._focus_refresh_task: asyncio.Task[None] | None = None
         self._focus_refresh_pending = False
         self._focus_epoch = 0
-        self._pending_focus_id: str | None = None
+        self._pending_focus: tuple[str, str] | None = None
         # Remember selected tabs and panes even in inactive windows.
         self._iterm_app: iterm2.app.App | None = None
         self._focused_by_window: dict[str, str] = {}
@@ -193,9 +205,11 @@ class AgentMonitorServer:
         )
         self._last_panel_recovery = -float("inf")
         self._panel_recoveries = 0
+        self._panel_views: dict[str, dict[str, Any]] = {}
         self._panel_recovery_candidate: tuple[str, float] | None = None
         self._runner: web.AppRunner | None = None
-        self._git_tasks: dict[str, asyncio.Task[GitInfo]] = {}
+        self._git_tasks: dict[str, asyncio.Task[GitInfo | None]] = {}
+        self._git_gate = asyncio.Semaphore(4)
 
     @property
     def url(self) -> str:
@@ -239,15 +253,14 @@ class AgentMonitorServer:
         self._health_task = asyncio.create_task(
             self._supervise_monitor("panels", self._monitor_panel_health)
         )
+        self._scanner_task = asyncio.create_task(
+            self._supervise_monitor("scanner", self._monitor_sessions)
+        )
 
     async def stop(self) -> None:
         """Cancel workers and close clients before releasing the listening port."""
-        tasks = set(self._detached_tasks)
-        # A timed-out scan must not launch another thread for a Git read that
-        # is still blocked on disk. Keep these jobs shared until completion.
-        for git_task in self._git_tasks.values():
-            git_task.cancel()
-        await asyncio.gather(*self._git_tasks.values(), return_exceptions=True)
+        tasks: set[asyncio.Task[Any]] = set(self._detached_tasks)
+        tasks.update(self._git_tasks.values())
         tasks.update(
             task
             for task in (
@@ -257,6 +270,7 @@ class AgentMonitorServer:
                 self._focus_worker_task,
                 self._focus_refresh_task,
                 self._scan_refresh_task,
+                self._scanner_task,
             )
             if task is not None
         )
@@ -427,13 +441,13 @@ class AgentMonitorServer:
                     update = await monitor.async_get_next_update()
                     if update.active_session_changed:
                         if self._patch_focused_session(update.active_session_changed.session_id):
-                            await self._broadcast_focus()
+                            await self._broadcast_focus(wait=False)
                         else:
                             self._focus_epoch += 1
                             self._queue_focus_refresh()
                     elif update.selected_tab_changed:
                         if self._patch_selected_tab(update.selected_tab_changed.tab_id):
-                            await self._broadcast_focus()
+                            await self._broadcast_focus(wait=False)
                         else:
                             self._focus_epoch += 1
                             self._queue_focus_refresh()
@@ -458,7 +472,7 @@ class AgentMonitorServer:
         try:
             while self._focus_refresh_pending:
                 self._focus_refresh_pending = False
-                await self._refresh_focused_rows()
+                await asyncio.wait_for(self._refresh_focused_rows(), timeout=self._FOCUS_TIMEOUT)
         except Exception as error:
             # A disconnected API or closing window must not stop the focus
             # monitor; another event can retry once iTerm becomes available.
@@ -581,63 +595,78 @@ class AgentMonitorServer:
             window_id = self._session_window_ids.get(session_id)
             row["focused"] = self._focused_by_window.get(window_id or "") == session_id
 
-    async def _broadcast_focus(self) -> None:
-        """Send only changed markers, scoped to each connected panel."""
+    async def _broadcast_focus(self, *, wait: bool = True) -> None:
+        """Keep at most one focus writer per panel, even in a burst of tab changes."""
+        sends = []
         for client in list(self._sse_clients):
             window_id = self._sse_window_ids.get(client, "")
-            if not window_id:
-                continue
             session_id = self._focused_by_window.get(window_id, "")
+            if not window_id or client in self._sending_focus:
+                continue
             if self._sse_focus_ids.get(client) == session_id:
                 continue
-            try:
-                await self._send_panel_event(
-                    client,
-                    "focus-changed",
-                    {"window_id": window_id, "focused": [session_id] if session_id else []},
-                )
-            except Exception:
-                self._sse_clients.discard(client)
-                self._sse_window_ids.pop(client, None)
-                self._sse_focus_ids.pop(client, None)
+            self._sending_focus.add(client)
+            send = self._send_focus(client, window_id)
+            if wait:
+                sends.append(send)
             else:
-                self._sse_focus_ids[client] = session_id
+                self._spawn_detached(send)
+        if sends:
+            await asyncio.gather(*sends)
+
+    async def _send_focus(self, client: web.StreamResponse, window_id: str) -> None:
+        try:
+            while client in self._sse_clients:
+                session_id = self._focused_by_window.get(window_id, "")
+                if self._sse_focus_ids.get(client) == session_id:
+                    return
+                data = {"window_id": window_id, "focused": [session_id] if session_id else []}
+                await self._send_panel_event(client, "focus-changed", data)
+                if client in self._sse_clients:
+                    self._sse_focus_ids[client] = session_id
+        finally:
+            self._sending_focus.discard(client)
 
     async def _broadcast_sse(
         self, event: str, data: object = None, *, window_id: str | None = None
     ) -> None:
         """Send an event, optionally restricted to panels bound to one window."""
-        dead: list[web.StreamResponse] = []
-        for client in list(self._sse_clients):
-            if window_id is not None and self._sse_window_ids.get(client) != window_id:
-                continue
-            try:
-                await self._send_panel_event(client, event, data)
-            except Exception:
-                dead.append(client)
-        for d in dead:
-            self._sse_clients.discard(d)
-            self._sse_window_ids.pop(d, None)
-            self._sse_focus_ids.pop(d, None)
+        await asyncio.gather(
+            *(
+                self._send_panel_event(client, event, data)
+                for client in list(self._sse_clients)
+                if window_id is None or self._sse_window_ids.get(client) == window_id
+            )
+        )
 
     async def _send_panel_event(
         self, client: web.StreamResponse, event: str, data: object = None
     ) -> None:
         payload = {} if data is None else data
-        if isinstance(client, web.WebSocketResponse):
-            await asyncio.wait_for(client.send_json({"event": event, "data": payload}), timeout=2)
-        else:
-            # Older pages may reconnect before iTerm reloads their HTML.
-            await asyncio.wait_for(
-                client.write(f"event: {event}\ndata: {json.dumps(payload)}\n\n".encode()), timeout=2
-            )
+        try:
+            if isinstance(client, web.WebSocketResponse):
+                send = client.send_json({"event": event, "data": payload})
+            else:
+                # Older pages may reconnect before iTerm reloads their HTML.
+                send = client.write(f"event: {event}\ndata: {json.dumps(payload)}\n\n".encode())
+            await asyncio.wait_for(send, timeout=2)
+        except Exception:
+            self._counts["send_failures"] += 1
+            self._sse_clients.discard(client)
+            self._sse_window_ids.pop(client, None)
+            self._sse_focus_ids.pop(client, None)
+            if isinstance(client, web.WebSocketResponse):
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(client.close(), timeout=1)
 
     async def _handle_ws(self, request: web.Request) -> web.WebSocketResponse:
         """Push events without occupying WebKit's finite HTTP request slots."""
-        response = web.WebSocketResponse(heartbeat=30, max_msg_size=1024)
+        response = web.WebSocketResponse(heartbeat=30, max_msg_size=32768)
         await response.prepare(request)
         self._sse_clients.add(response)
-        self._sse_window_ids[response] = request.query.get("window", "")
+        owner = request.query.get("window", "")
+        self._sse_window_ids[response] = owner
+        local_view = request.headers.get("Origin") == self.url.rstrip("/")
         self._panel_health[response] = {
             "seen": time.monotonic(),
             "frame_wait_ms": 0,
@@ -646,6 +675,8 @@ class AgentMonitorServer:
             "data_age_ms": None,
         }
         try:
+            if local_view and owner in self._panel_views:
+                await self._send_panel_event(response, "view-state", self._panel_views[owner])
             await self._broadcast_focus()
             async for message in response:
                 if message.type != web.WSMsgType.TEXT:
@@ -654,7 +685,23 @@ class AgentMonitorServer:
                     data = message.json()
                 except (ValueError, TypeError):
                     continue
-                if isinstance(data, dict) and data.get("event") == "panel-health":
+                if not isinstance(data, dict):
+                    continue
+                if data.get("event") == "view-state":
+                    if (
+                        local_view
+                        and owner in (self._window_ids or ())
+                        and isinstance(data.get("search"), str)
+                        and all(
+                            isinstance(data.get(key), list)
+                            and all(isinstance(item, str) for item in data[key])
+                            for key in ("repos", "groups")
+                        )
+                    ):
+                        self._panel_views[owner] = {
+                            key: data[key] for key in ("search", "repos", "groups")
+                        }
+                elif data.get("event") == "panel-health":
                     age = data.get("data_age_ms")
                     wait = data.get("frame_wait_ms", 0)
                     self._panel_health[response] = {
@@ -795,6 +842,10 @@ class AgentMonitorServer:
 
     async def _handle_diagnostics(self, request: web.Request) -> web.Response:
         """Local transport counts, without session names or terminal content."""
+
+        def p95(samples: deque[float]) -> float | None:
+            return round(sorted(samples)[-1 - len(samples) // 20], 2) if samples else None
+
         sockets = sum(isinstance(client, web.WebSocketResponse) for client in self._sse_clients)
         now = time.monotonic()
         return web.json_response(
@@ -809,6 +860,10 @@ class AgentMonitorServer:
                 "scan_error": self._scan_error,
                 "monitors": dict(self._monitor_states),
                 "panel_recoveries": self._panel_recoveries,
+                "counts": dict(self._counts),
+                "scan_p95_ms": p95(self._scan_ms),
+                "activation_p95_ms": p95(self._activation_ms),
+                "git_pending": len(self._git_tasks),
                 "panels": [
                     {
                         "js_age_seconds": now - health["seen"],
@@ -822,49 +877,75 @@ class AgentMonitorServer:
             }
         )
 
+    async def _monitor_sessions(self) -> None:
+        """One clock for every connected panel, including suspended WebViews."""
+        delay = 1.0
+        while True:
+            await asyncio.sleep(delay)
+            delay = 1.0
+            if not self._sse_clients:
+                continue
+            now = time.monotonic()
+            remaining = self._scan_interval(now) - (now - self._scan_cache[0])
+            if remaining > 0:
+                delay = min(1.0, remaining)
+            else:
+                self._refresh_sessions_in_background()
+
+    def _scan_interval(self, now: float) -> float:
+        if self._scan_error or now - self._last_change < 60:
+            return self._SCAN_CACHE_TTL
+        rows = self._published or []
+        if any(row.get("agent_state") == "running" for row in rows):
+            return self._SCAN_CACHE_TTL
+        if not any(p["visible"] for p in self._panel_health.values()):
+            return 5
+        return self._SCAN_CACHE_TTL if any(row.get("agent_type") for row in rows) else 3
+
     async def _handle_sessions(
         self, request: web.Request | None, *, force: bool = False
     ) -> web.Response:
-        """Serve the latest scan; concurrent or rapid polls share one scan.
-
-        Clicking a session row refetches immediately, so without this cache a
-        burst of clicks runs a full iTerm/git/screen scan per click and the
-        RPC pipe backs up. The cache holds the raw scan; SessionStateTracker
-        runs per request on copies so acknowledged flags clear correctly.
-        """
-        # A newly opened panel can display the last complete snapshot without
-        # joining a slow scan or waiting for new-window Toolbelt setup.
+        """Serve the last complete snapshot immediately, even during a blocked scan."""
+        if request is not None:
+            self._counts["session_requests"] += 1
         if request is not None and request.query.get("cached") == "1" and self._scan_cache[0]:
             self._refresh_sessions_in_background()
-            return self._sessions_response(request)
+        else:
+            await self._refresh_sessions(force=force)
+        return self._sessions_response(request)
 
+    async def _refresh_sessions(self, *, force: bool = False) -> None:
         async with self._scan_lock:
-            timestamp, raw = self._scan_cache
-            fresh = False
-            if force or timestamp == 0.0 or time.monotonic() - timestamp > self._SCAN_CACHE_TTL:
-                try:
-                    self._scan_started_at = time.monotonic()
-                    raw = await asyncio.wait_for(self._scan_sessions(), timeout=self._SCAN_TIMEOUT)
-                except Exception as error:
-                    failure = type(error).__name__
-                    if self._scan_error != failure:
-                        print(f"iterm-agents: session scan unavailable ({failure})")
-                    self._scan_error = failure
-                    self._session_state.invalidate_observations()
-                    if timestamp == 0.0:
-                        raise web.HTTPServiceUnavailable(text="Session scan unavailable") from error
-                    # Serve the previous display state; retry on the next poll.
-                else:
-                    self._scan_error = None
-                    timestamp = time.monotonic()
-                    self._scan_cache = (timestamp, raw)
-                    fresh = True
-                finally:
-                    self._scan_started_at = None
-            response = self._sessions_response(request, fresh=fresh)
-            if fresh:
-                self._spawn_detached(self._broadcast_sse("sessions-changed"))
-            return response
+            timestamp, _ = self._scan_cache
+            if not force and timestamp and time.monotonic() - timestamp <= self._SCAN_CACHE_TTL:
+                return
+            previous_error = self._scan_error
+            previous_windows = self._window_ids
+            self._counts["scans"] += 1
+            started = self._scan_started_at = time.monotonic()
+            try:
+                raw = await asyncio.wait_for(self._scan_sessions(), timeout=self._SCAN_TIMEOUT)
+            except Exception as error:
+                self._counts["scan_failures"] += 1
+                failure = type(error).__name__
+                if self._scan_error != failure:
+                    print(f"iterm-agents: session scan unavailable ({failure})")
+                self._scan_error = failure
+                self._session_state.invalidate_observations()
+                if timestamp == 0.0:
+                    raise web.HTTPServiceUnavailable(text="Session scan unavailable") from error
+                if not previous_error:
+                    self._spawn_detached(self._broadcast_sse("sessions-changed"))
+                return
+            finally:
+                self._scan_ms.append((time.monotonic() - started) * 1000)
+                self._scan_started_at = None
+            self._scan_error = None
+            self._scan_cache = (time.monotonic(), raw)
+            if previous_error or previous_windows != self._window_ids:
+                self._published = None
+            self._publish_sessions(fresh=True)
+            await self._broadcast_focus(wait=False)
 
     def _refresh_sessions_in_background(self) -> None:
         """At most one refresh; callers keep reading the completed snapshot."""
@@ -878,27 +959,29 @@ class AgentMonitorServer:
         self._detached_tasks.add(self._scan_refresh_task)
         self._scan_refresh_task.add_done_callback(self._detached_done)
 
-    async def _refresh_sessions(self, *, force: bool = False) -> None:
-        await self._handle_sessions(None, force=force)
+    def _publish_sessions(self, *, fresh: bool = False) -> None:
+        # Identical raw samples can still confirm a turn. Only a new observation
+        # advances the tracker, and all panels share the resulting display rows.
+        sessions = self._display_rows(fresh=fresh)
+        if self._published != sessions:
+            self._published = sessions
+            self._last_change = time.monotonic()
+            self._counts["snapshot_changes"] += 1
+            self._spawn_detached(self._broadcast_sse("sessions-changed"))
 
-    def _sessions_response(
-        self, request: web.Request | None, *, fresh: bool = False
-    ) -> web.Response:
-        """Decorate a completed snapshot without advancing cached observations."""
+    def _display_rows(self, *, fresh: bool) -> list[SessionRow]:
         timestamp, raw = self._scan_cache
         sessions = self._session_state.apply(
             [s.copy() for s in raw], fresh=fresh, observed_at=timestamp
         )
-        window_id = request.query.get("window", "") if request is not None else ""
-        focused_id = self._focused_by_window.get(window_id)
         sidebar_items = self._sidebar_order()
         positions = {key: i for items in sidebar_items.values() for i, key in enumerate(items)}
         live_memberships = {}
         for row in sessions:
-            row["focused"] = bool(window_id and row["id"] == focused_id)
+            row["focused"] = False
             group = self._group_for_row(row)
             if group is not None:
-                row["group"] = group
+                row["group"] = group.copy()
                 live_memberships[row["id"]] = group["id"]
                 if (group["root_repo"], group["id"]) in self._item_order:
                     row["group_position"] = positions[self._sidebar_key(row, None)]
@@ -924,6 +1007,21 @@ class AgentMonitorServer:
             }
             if groups_changed:
                 self._save_sidebar()
+        return sessions
+
+    def _sessions_response(self, request: web.Request | None) -> web.Response:
+        timestamp = self._scan_cache[0]
+        window_id = request.query.get("window", "") if request is not None else ""
+        focused_id = self._focused_by_window.get(window_id)
+        sessions = self._published
+        if sessions is None:
+            sessions = self._display_rows(fresh=False)
+        if window_id and focused_id:
+            for i, row in enumerate(sessions):
+                if row["id"] == focused_id:
+                    sessions = sessions.copy()
+                    sessions[i] = {**row, "focused": True}
+                    break
         # Cached rows can predate a new window. Their absence is not evidence
         # that its confirmed binding is invalid; use the native window snapshot.
         owner = "unknown"
@@ -952,6 +1050,8 @@ class AgentMonitorServer:
         # A window the user hides by hand stays marked and is not reopened.
         window_ids = {w.window_id for w in iterm2_app.terminal_windows}
         self._window_ids = window_ids
+        for closed in self._panel_views.keys() - window_ids:
+            del self._panel_views[closed]
         self._toolbelt_ready_windows.intersection_update(window_ids)
         new_window_ids = window_ids - self._toolbelt_ready_windows
         if iterm2_app.current_terminal_window_id in new_window_ids:
@@ -1013,19 +1113,15 @@ class AgentMonitorServer:
             )
         )
 
-        # Drop tracking state for sessions that closed and expired cache
-        # entries; both dicts would otherwise grow for the process lifetime.
+        # Retain the previous Git result only while the path is still in use.
         live_session_ids = {session.session_id for session in session_map.values()}
         self._cursor_footer = {
             session_id: entry
             for session_id, entry in self._cursor_footer.items()
             if session_id in live_session_ids
         }
-        now = time.monotonic()
         self._git_cache = {
-            path: entry
-            for path, entry in self._git_cache.items()
-            if now - entry[0] < self._GIT_CACHE_TTL
+            path: entry for path, entry in self._git_cache.items() if path in git_paths
         }
 
         # Rows keep pane order (window, tab, session) so a status change
@@ -1048,15 +1144,30 @@ class AgentMonitorServer:
             return cached[1]
         task = self._git_tasks.get(path)
         if task is None:
-            task = asyncio.create_task(asyncio.to_thread(get_git_info, path))
+            task = asyncio.create_task(self._read_git(path))
             self._git_tasks[path] = task
         try:
-            info = await asyncio.shield(task)
+            return await asyncio.wait_for(asyncio.shield(task), self._GIT_BUDGET)
+        except asyncio.TimeoutError:
+            self._counts["git_timeouts"] += 1
+            return cached[1] if cached else None
+
+    async def _read_git(self, path: str) -> GitInfo | None:
+        """Bound queued work as well as the number of outstanding disk reads."""
+        try:
+            await asyncio.wait_for(self._git_gate.acquire(), self._GIT_BUDGET)
+            try:
+                info = await asyncio.to_thread(get_git_info, path)
+            finally:
+                self._git_gate.release()
+            self._git_cache[path] = (time.monotonic(), info)
+            return info
+        except Exception:
+            self._counts["git_failures"] += 1
+            cached = self._git_cache.get(path)
+            return cached[1] if cached else None
         finally:
-            if task.done():
-                self._git_tasks.pop(path, None)
-        self._git_cache[path] = (now, info)
-        return info
+            self._git_tasks.pop(path, None)
 
     async def _session_row(
         self,
@@ -1099,13 +1210,14 @@ class AgentMonitorServer:
         session_id = request.query.get("session", "")
         if not session_id:
             return web.Response(text="no session id", status=400)
-        self._session_state.acknowledge(session_id)
+        if self._session_state.acknowledge(session_id):
+            self._publish_sessions()
 
         # iTerm serializes activation work internally. Letting every HTTP click
         # issue its own RPC makes fast cross-window clicks pile up and sometimes
         # complete out of order. One worker owns that RPC stream; while it is
         # busy, only the most recent requested destination matters.
-        self._pending_focus_id = session_id
+        self._pending_focus = session_id, request.query.get("window", "")
         if self._focus_worker_task is None or self._focus_worker_task.done():
             self._focus_worker_task = asyncio.create_task(self._drain_focus_requests())
         return web.Response(text="ok")
@@ -1113,15 +1225,18 @@ class AgentMonitorServer:
     async def _drain_focus_requests(self) -> None:
         """Activate the current target, coalescing queued clicks to the latest."""
         try:
-            while self._pending_focus_id is not None:
-                session_id = self._pending_focus_id
-                self._pending_focus_id = None
+            while self._pending_focus is not None:
+                session_id, owner = self._pending_focus
+                self._pending_focus = None
                 try:
-                    await self._activate_session(session_id)
+                    started = time.monotonic()
+                    await asyncio.wait_for(self._activate_session(session_id), self._FOCUS_TIMEOUT)
+                    self._activation_ms.append((time.monotonic() - started) * 1000)
+                    self._counts["activations"] += 1
                 except Exception:
-                    # A pane can close between the click and activation. Keep
-                    # draining so a newer click cannot be stranded behind it.
-                    continue
+                    self._counts["activation_failures"] += 1
+                    if owner and not self._pending_focus:
+                        self._spawn_detached(self._broadcast_sse("focus-failed", window_id=owner))
         finally:
             self._focus_worker_task = None
 
@@ -1138,12 +1253,12 @@ class AgentMonitorServer:
                 pass  # closed between scan and click; fall through to lookup
             else:
                 if self._patch_focused_session(session_id, select_tab=True):
-                    self._spawn_detached(self._broadcast_focus())
+                    await self._broadcast_focus(wait=False)
                 return
 
         iterm2_app = await iterm2.app.async_get_app(self.connection)
         if iterm2_app is None:
-            return
+            raise RuntimeError("Cannot locate the session")
         self._index_layout(iterm2_app)
 
         for window in iterm2_app.terminal_windows:
@@ -1152,8 +1267,9 @@ class AgentMonitorServer:
                     if session.session_id == session_id:
                         await session.async_activate()
                         if self._patch_focused_session(session_id, select_tab=True):
-                            self._spawn_detached(self._broadcast_focus())
+                            await self._broadcast_focus(wait=False)
                         return
+        raise LookupError("Session closed before activation")
 
     async def _handle_clear(self, request: web.Request) -> web.Response:
         """Mark done agents as read without focusing; one session, or all when omitted."""
@@ -1162,6 +1278,7 @@ class AgentMonitorServer:
             self._session_state.acknowledge(session_id)
         else:
             self._session_state.acknowledge_all()
+        self._publish_sessions()
         return web.Response(text="ok")
 
     async def _handle_label(self, request: web.Request) -> web.Response:
@@ -1170,6 +1287,7 @@ class AgentMonitorServer:
         if not session_id:
             return web.Response(text="no session id", status=400)
         self._session_state.set_label(session_id, request.query.get("label", ""))
+        self._publish_sessions()
         return web.Response(text="ok")
 
     async def _layout_panes(
@@ -1188,9 +1306,7 @@ class AgentMonitorServer:
 
         return {
             pane["id"]: pane
-            for pane in await asyncio.gather(*(
-                read(session) for session in sessions
-            ))
+            for pane in await asyncio.gather(*(read(session) for session in sessions))
         }
 
     async def _layout_hint(self, session: iterm2.session.Session, agent: str) -> str:
@@ -1233,10 +1349,14 @@ class AgentMonitorServer:
                     if item.removeprefix("session:") in members
                 ]
                 if ids:
-                    groups.append({
-                        "name": group["name"], "color": group["color"],
-                        "root_repo": group["root_repo"], "members": ids,
-                    })
+                    groups.append(
+                        {
+                            "name": group["name"],
+                            "color": group["color"],
+                            "root_repo": group["root_repo"],
+                            "members": ids,
+                        }
+                    )
         return groups
 
     def _restore_layout_groups(
@@ -1248,7 +1368,10 @@ class AgentMonitorServer:
             root = group["root_repo"]
             ids = [restored[member].session_id for member in group["members"]]
             self._groups[group_id] = {
-                "id": group_id, "root_repo": root, "name": group["name"], "color": group["color"],
+                "id": group_id,
+                "root_repo": root,
+                "name": group["name"],
+                "color": group["color"],
             }
             for session_id in ids:
                 self._session_group_ids[session_id] = group_id
@@ -1348,13 +1471,18 @@ class AgentMonitorServer:
             metadata = await self._layout_panes(sessions, agents)
 
         if action == "inspect":
-            hints = await asyncio.gather(*(
-                self._layout_hint(session, agents.get(session.session_id, ""))
-                for session in sessions
-            ))
-            return {"panes": [
-                {**pane, "hint": hint} for pane, hint in zip(metadata.values(), hints, strict=True)
-            ]}
+            hints = await asyncio.gather(
+                *(
+                    self._layout_hint(session, agents.get(session.session_id, ""))
+                    for session in sessions
+                )
+            )
+            return {
+                "panes": [
+                    {**pane, "hint": hint}
+                    for pane, hint in zip(metadata.values(), hints, strict=True)
+                ]
+            }
 
         if action == "save":
             assert window is not None
@@ -1370,7 +1498,7 @@ class AgentMonitorServer:
                     conversation = parse_resume_hint(hint, agents.get(pane_id, ""))
                 if conversation is None:
                     raise LayoutError(
-                        f'Enter a valid resume command for {metadata[pane_id]["title"]}.'
+                        f"Enter a valid resume command for {metadata[pane_id]['title']}."
                     )
                 metadata[pane_id]["conversation"] = conversation
             frame = await window.async_get_frame()
@@ -1388,7 +1516,8 @@ class AgentMonitorServer:
             }
             await asyncio.to_thread(save_layout, saved)
             return {
-                "tabs": len(saved["tabs"]), "groups": len(saved["groups"]),
+                "tabs": len(saved["tabs"]),
+                "groups": len(saved["groups"]),
                 "conversations": len(hints_by_id),
             }
 
@@ -1467,9 +1596,10 @@ class AgentMonitorServer:
                 if not self._save_sidebar():
                     warnings.append("Could not save custom groups for the next monitor restart.")
 
-        outcomes = await asyncio.gather(*(
-            resume_in_pane(self.connection, restored[i], conversations[i]) for i in selected
-        ), return_exceptions=True)
+        outcomes = await asyncio.gather(
+            *(resume_in_pane(self.connection, restored[i], conversations[i]) for i in selected),
+            return_exceptions=True,
+        )
         for pane_id, outcome in zip(selected, outcomes, strict=True):
             if isinstance(outcome, BaseException):
                 title = conversations[pane_id]["title"]
@@ -1485,7 +1615,8 @@ class AgentMonitorServer:
             saved: SidebarState = json.loads(path.read_text())
             groups = saved["groups"]
             if not isinstance(groups, dict) or any(
-                not isinstance(group, dict) or not all(
+                not isinstance(group, dict)
+                or not all(
                     isinstance(group.get(key), str) for key in ("id", "root_repo", "name", "color")
                 )
                 for group in groups.values()
@@ -1582,7 +1713,11 @@ class AgentMonitorServer:
         return web.json_response({"closed": closed, "total": len(members)})
 
     async def _move_session_into_tab(
-        self, source_id: str, destination_ids: list[str], *, before: bool,
+        self,
+        source_id: str,
+        destination_ids: list[str],
+        *,
+        before: bool,
     ) -> bool:
         app = await iterm2.app.async_get_app(self.connection)
         source = app.get_session_by_id(source_id, include_buried=False) if app else None
@@ -1598,7 +1733,9 @@ class AgentMonitorServer:
             raise web.HTTPConflict(text="Drop onto a session card to choose the destination tab.")
         above_id, below_id = (source_id, destination_id) if before else (destination_id, source_id)
         if source_tab.tab_id == destination_tab.tab_id and _panes_are_stacked(
-            destination_tab.root, above_id, below_id,
+            destination_tab.root,
+            above_id,
+            below_id,
         ):
             return False
         # iTerm2 can report a native tab's tmux window ID as the string "-1".
@@ -1614,14 +1751,19 @@ class AgentMonitorServer:
             for tab in window.tabs:
                 if tab.tab_id == destination_tab_id:
                     root = iterm2.session.Splitter.from_node(  # type: ignore[no-untyped-call]
-                        tab.root, self.connection,
+                        tab.root,
+                        self.connection,
                     )
                     if _panes_are_stacked(root, above_id, below_id):
                         return True
         raise web.HTTPBadGateway(text="iTerm2 did not confirm the pane move.")
 
     async def _move_group_pane(
-        self, group: SessionGroup | None, source_id: str, destination_id: object, before: object,
+        self,
+        group: SessionGroup | None,
+        source_id: str,
+        destination_id: object,
+        before: object,
     ) -> bool:
         if not source_id or not isinstance(destination_id, str) or source_id == destination_id:
             raise web.HTTPBadRequest(text="Expected two distinct sessions.")
@@ -1647,7 +1789,8 @@ class AgentMonitorServer:
         try:
             async with self._layout_lock:
                 moved = await asyncio.wait_for(
-                    self._move_session_into_tab(source_id, destinations, before=before), 6,
+                    self._move_session_into_tab(source_id, destinations, before=before),
+                    6,
                 )
         except iterm2.capabilities.AppVersionTooOld as error:
             raise web.HTTPNotImplemented(text="Upgrade iTerm2 to move panes.") from error
@@ -1687,9 +1830,8 @@ class AgentMonitorServer:
         if action in ("create", "recolor") and not re.fullmatch(r"#[0-9a-f]{6}", color):
             raise web.HTTPBadRequest(text="Invalid group color")
 
-        if (
-            action in ("close", "move-pane")
-            and request.headers.get("Origin") != self.url.rstrip("/")
+        if action in ("close", "move-pane") and request.headers.get("Origin") != self.url.rstrip(
+            "/"
         ):
             raise web.HTTPForbidden(text="This action must come from the Agents panel.")
         if self._moving_group_pane:
@@ -1701,15 +1843,19 @@ class AgentMonitorServer:
         pane_moved = None
         if action == "move-pane":
             pane_moved = await self._move_group_pane(
-                group, session_id, data.get("destination", ""), data.get("before", False),
+                group,
+                session_id,
+                data.get("destination", ""),
+                data.get("before", False),
             )
         elif action in ("create", "move"):
             ids = data.get("sessions", [session_id])
             if not isinstance(ids, list) or not ids or not all(isinstance(i, str) for i in ids):
                 raise web.HTTPBadRequest(text="Expected session IDs")
-            rows = [next((r for r in self._scan_cache[1] if r["id"] == i), None) for i in ids]
-            if None in rows:
+            by_id = {row["id"]: row for row in self._scan_cache[1]}
+            if any(i not in by_id for i in ids):
                 raise web.HTTPNotFound(text="Session is no longer available")
+            rows = [by_id[i] for i in ids]
             row = rows[0]
             repo = row.get("root_repo", "")
             if any(r.get("root_repo", "") != repo for r in rows):
@@ -1767,7 +1913,7 @@ class AgentMonitorServer:
             raise web.HTTPBadRequest(text="Unknown group action")
 
         self._prune_groups()
-        self._spawn_detached(self._broadcast_sse("sessions-changed"))
+        self._publish_sessions()
         if not self._save_sidebar():
             raise web.HTTPInsufficientStorage(text="Could not save groups for the next restart.")
         if pane_moved is not None:
@@ -1796,7 +1942,10 @@ class AgentMonitorServer:
         """Upgrade an idle session while its live-turn hint is on screen."""
         text = await self._screen_text(session)
         if text is None and agent_type in (
-            AgentType.AGY, AgentType.CLAUDE, AgentType.CODEX, AgentType.QODERCN
+            AgentType.AGY,
+            AgentType.CLAUDE,
+            AgentType.CODEX,
+            AgentType.QODERCN,
         ):
             return AgentState.UNKNOWN.value
         if text is not None and screen_shows_active_turn(agent_type, text):

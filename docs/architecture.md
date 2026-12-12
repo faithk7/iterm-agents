@@ -31,9 +31,19 @@ parsers do no I/O.
 3. The detector associates agent processes with session shells by ancestry.
    Idle or unknown agents can gain running evidence from their visible screen.
    Cursor also tracks whether its screen signature has changed recently.
-4. The server caches the completed scan. Each response copies those rows before
-   the state tracker adds labels and completion marks. Focus flags are scoped
-   to the requesting panel's window.
+4. The server keeps raw observations separate from shared display rows. The
+   state tracker adds labels and confirms completion before the server compares
+   snapshots. A request overlays the owning window's focus on a copy of the
+   affected row. Cached reads cannot advance completion.
+5. One supervised scanner serves connected panels at roughly one-second intervals.
+   After a minute without display changes, a visible panel with no agents can
+   wait three seconds. Hidden idle panels can wait five. A running agent,
+   including one awaiting idle confirmation, keeps the normal cadence.
+6. WebSocket events announce changes and carry window-specific focus updates.
+   Visible panels reconcile every ten seconds, hidden panels every thirty.
+   Without a working socket, they poll every one or five seconds respectively,
+   subject to request failure backoff. Reconnect attempts back off from three
+   to thirty seconds. Returning to a visible panel triggers a fresh read.
 
 The session API uses string values for agent types and states. `running`,
 `idle`, and `unknown` are observation states; `awaiting_user` is a display state
@@ -64,7 +74,10 @@ Panel requests have an eight-second deadline covering response-body decoding;
 scan work has a six-second deadline. A timed-out scan invalidates completion
 confirmation, preserves the previous snapshot, and marks it stale. Timed-out
 Git reads remain shared so retries do not spawn additional threads for the
-same blocked directory. A freshness header drives the panel's paused indicator.
+same blocked directory. Four Git reads may run at once. After 200 ms the scan
+uses the last result for that directory or leaves metadata empty until a later
+scan. A freshness header drives the panel's paused indicator. An activation
+has two seconds to finish before the worker moves on to the newest click.
 
 Keyboard, focus, and panel-health monitors run under bounded retry backoff.
 The panel-health monitor exchanges application acknowledgements every 15
@@ -79,8 +92,50 @@ Tool registration is global, so a rebuild can replace every Agents view.
 menu action **Reload Agents Panel**, and `--reload-panel`.
 The CLI discovers and verifies the local monitor through a per-user runtime
 file and bypasses the monitor's single-instance lock. Rebuilding views leaves
-backend groups, labels, and completion state intact, but resets view-local search and
-collapse state. It does not restart iTerm2 or the monitored CLIs.
+backend groups, labels, and completion state intact. The monitor also keeps the
+last received search and collapse state in memory per live window. Only a
+same-origin panel bound to that window receives it on reconnect. A restart
+clears this temporary view state. Unsynced edits can be lost.
+
+## Measuring changes
+
+Run the following on the same Mac with similar load before and after a change.
+
+```sh
+uv run pytest -qs tests/test_webkit_transport.py -k 'large_panel or six_panel'
+uv run pytest -q tests/test_recovery.py tests/test_ui.py tests/test_server.py
+```
+
+The native 240 px WebKit probe uses 120 synthetic sessions and 60 samples per
+operation. It measures script and synchronous layout, excluding GPU presentation.
+Status, title, focus, and unchanged updates must replace zero unrelated cards.
+Changing search results can rebuild the list. The six-connection probe measures
+the HTTP acknowledgement with a simulated activation. It cannot tell you how
+long iTerm took to display a pane.
+
+The monitor's local `/api/diagnostics` reports process-lifetime counters and
+95th-percentile timings over up to 128 recent scans and successful activations.
+Compare counter deltas over equal windows. With a healthy idle socket, scans
+continue while snapshot changes level off and visible panels make roughly
+one reconciliation request per ten seconds. A surge in Git timeouts, scan
+failures, connection failures, or recoveries warrants investigation.
+
+Use these as investigation thresholds. Gate automated tests on work counts,
+ordering, bounded queues and recovery because hardware speed varies.
+
+| Check | Target |
+| --- | --- |
+| Press feedback and 100-session search | Under 50 ms each |
+| Cached activation on a warm live monitor | p95 under 150 ms |
+| Idle monitor CPU after warm-up | Average under 1% |
+| Day-long run with stable session count | No sustained memory or task growth |
+
+For endurance checks, record process CPU, resident memory, pending Git jobs,
+and diagnostics after warm-up and at regular intervals for 24 hours. Include
+closing and opening panes, switching windows rapidly, sleep/wake and reconnect.
+Compare like workloads. Confirm an interrupted scan never creates a false done
+mark and a hidden Toolbelt stays hidden. Use test fixtures for destructive
+actions and blocked I/O.
 
 Run `uv run pytest`, `uv run ruff check src/`,
 `uv run ruff format --check src/`, and `uv run mypy src/`.

@@ -592,6 +592,69 @@ function waitFor(condition, message) {
         await asyncio.gather(*server._detached_tasks, return_exceptions=True)
 
 
+async def test_large_panel_updates(webkit_probe: Path, tmp_path: Path) -> None:
+    """Time real layout work, but gate on DOM churn rather than machine speed."""
+    html = AGENT_MONITOR_HTML.replace("<script>", """<script>
+window.name = 'iterm-agents:window:w1';
+window.fetch = () => new Promise(() => {});
+window.WebSocket = class { close() {} };
+""", 1).replace("</body>", r"""
+<script>
+allSessions = Array.from({length: 120}, (_, i) => ({
+  id: 's' + i, name: 'coding session ' + i, root_repo: 'app-' + i % 8,
+  branch: 'main', agent_type: 'codex', agent_state: 'idle',
+}));
+filterSessions(true);
+const stats = {};
+for (const kind of ['status', 'title', 'focus', 'search', 'unchanged']) {
+  const times = [];
+  let replacements = 0;
+  for (let i = 0; i < 60; i++) {
+    const other = document.querySelector('[data-session="s119"]');
+    const start = performance.now();
+    if (kind === 'status') {
+      allSessions[0] = {...allSessions[0], agent_state: i % 2 ? 'idle' : 'running'};
+      filterSessions();
+    } else if (kind === 'title') {
+      allSessions[0] = {...allSessions[0], name: 'edit ' + i};
+      filterSessions();
+    } else if (kind === 'focus') {
+      eventsSource.dispatch('focus-changed', {data: JSON.stringify({
+        window_id: 'w1', focused: ['s' + i % 2],
+      })});
+    } else if (kind === 'search') {
+      document.getElementById('search').value = i % 2 ? '' : 'session 1';
+      searchSessions();
+    } else filterSessions();
+    void document.body.offsetHeight;
+    times.push(performance.now() - start);
+    if (!other.isConnected) replacements++;
+    const target = document.querySelector('[data-session="s0"]');
+    if (kind === 'status' && !target.classList.contains(allSessions[0].agent_state))
+      throw new Error('Stale status');
+    if (kind === 'title' && target.querySelector('.session-name').textContent !== 'edit ' + i)
+      throw new Error('Stale title');
+    if (kind === 'focus' && document.querySelector('.current').dataset.session !== 's' + i % 2)
+      throw new Error('Stale focus');
+    if (kind === 'search' && Boolean(target) !== Boolean(i % 2))
+      throw new Error('Stale search');
+  }
+  stats[kind] = {p95_ms: times.sort((a,b) => a-b)[56], replacements};
+}
+window.webkit.messageHandlers.result.postMessage('DONE ' + JSON.stringify(stats));
+</script></body>""")
+    page = tmp_path / "benchmark.html"
+    page.write_text(html)
+    result = await asyncio.to_thread(
+        subprocess.run, [str(webkit_probe), page.as_uri(), "240"],
+        capture_output=True, text=True, timeout=15, check=True,
+    )
+    stats = json.loads(result.stdout.removeprefix("DONE "))
+    print("WebKit, 120 sessions", stats)
+    for kind in ("status", "title", "focus", "unchanged"):
+        assert stats[kind]["replacements"] == 0
+
+
 async def test_six_panel_streams_do_not_queue_a_card_click(webkit_probe: Path) -> None:
     server = AgentMonitorServer(connection=None)  # type: ignore[arg-type]
     rows = [{"id": "s-1", "name": "agent", "window_id": "w1", "agent_state": "idle"}]

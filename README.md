@@ -67,7 +67,7 @@ rm -rf "$HOME/.local/share/iterm-agents"
 
 只想关闭自动启动时，只删第一行的脚本即可，之后仍可手动运行 `"$HOME/.local/share/iterm-agents/venv/bin/iterm-agents"`。
 
-当前可见面板的 JavaScript 或动画帧回调停滞超过一分钟时，监控程序会再次检查，确认后自动重建面板。如果面板仍然空白，可在终端窗格内右键选择 **Reload Agents Panel**，或运行 `"$HOME/.local/share/iterm-agents/venv/bin/iterm-agents" --reload-panel`。重建会重置各面板的搜索和折叠状态，保留终端会话、分组和标签。
+当前可见面板的 JavaScript 或动画帧回调停滞超过一分钟时，监控程序会再次检查，确认后自动重建面板。如果面板仍然空白，可在终端窗格内右键选择 **Reload Agents Panel**，或运行 `"$HOME/.local/share/iterm-agents/venv/bin/iterm-agents" --reload-panel`。重建会保留终端会话、分组和标签，并恢复各窗口最近同步的搜索和折叠状态。搜索和折叠状态只保存在内存中，关闭窗口或重启监控程序后清除。
 
 不想自动启动时，可以保持 `iterm-agents` 命令在一个标签页里运行，按 `Ctrl+C` 停止。需要固定端口时加 `--port 50123`。
 

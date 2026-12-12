@@ -128,8 +128,15 @@ async def show_layout_dialog(url: str, frame: Frame) -> str:
         "maxHeight": min(520, max(150, frame.size.height - 72)),
     }
     process = await asyncio.create_subprocess_exec(
-        "/usr/bin/osascript", "-l", "JavaScript", "-e", _NATIVE_PANEL, url, json.dumps(anchor),
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        "/usr/bin/osascript",
+        "-l",
+        "JavaScript",
+        "-e",
+        _NATIVE_PANEL,
+        url,
+        json.dumps(anchor),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
     )
     try:
         output, _ = await process.communicate()
@@ -146,13 +153,16 @@ async def show_layout_dialog(url: str, frame: Frame) -> str:
     return message
 
 
-LAYOUT_DIALOG_HTML = """<!DOCTYPE html>
+LAYOUT_DIALOG_HTML = (
+    """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
-""" + PANEL_CSS + """
+"""
+    + PANEL_CSS
+    + """
   body { background: #252526; font-size: 13px; }
   #layout-dialog {
     background: inherit; color: inherit; width: 100%; max-width: 100%;
@@ -579,3 +589,4 @@ LAYOUT_DIALOG_HTML = """<!DOCTYPE html>
 </body>
 </html>
 """
+)

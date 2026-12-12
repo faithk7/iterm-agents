@@ -132,14 +132,16 @@ class SessionStateTracker:
         else:
             self._labels.pop(session_id, None)
 
-    def acknowledge(self, session_id: str) -> None:
-        """Clear the transient completion state for a session."""
+    def acknowledge(self, session_id: str) -> bool:
+        """Return whether the panel needs to clear a completion mark."""
+        changed = session_id in self._awaiting_user_sessions
         self._awaiting_user_sessions.discard(session_id)
         if (
             session_id in self._last_agent_states
             and self._last_agent_states[session_id] != "running"
         ):
             self._last_agent_states[session_id] = "idle"
+        return changed
 
     def acknowledge_all(self) -> None:
         """Clear every transient completion state at once."""

@@ -41,12 +41,16 @@ function makePanel(savedName = '', probeRule = true) {
     {id: 'one', name: 'one', agent_state: 'idle', window_id: 'w1'},
     {id: 'two', name: 'two', agent_state: 'idle', window_id: 'w2'},
   ];
+  const flash = {dataset: {session: 'flash'}, classList: {
+    toggle(name, value) { if (name === 'just-done') flash.done = value; },
+  }, style: {setProperty() {}}, querySelector() {return {};}};
   const document = {
     styleSheets: [{cssRules: [{selectorText: '#owner-probe::-webkit-scrollbar'},
       ...(probeRule ? [{selectorText: '#owner-probe::-webkit-scrollbar:window-inactive'}] : [])]}],
     hasFocus: () => hasFocus,
     addEventListener(name, fn) {(documentEvents[name] ||= []).push(fn);},
-    querySelectorAll: () => [], querySelector: () => null,
+    querySelectorAll: selector => selector === '.agent' ? [flash] : [],
+    querySelector: () => null,
     createElement: () => ({set textContent(s) {this.innerHTML = s;}}),
     getElementById(id) {
       if (!elements.has(id)) elements.set(id, {
@@ -58,6 +62,7 @@ function makePanel(savedName = '', probeRule = true) {
     },
   };
   const context = vm.createContext({
+    CSS: {escape: String}, TextEncoder,
     Date: class extends Date { static now() { return clock; } },
     performance: {now: () => clock},
     requestAnimationFrame(fn) { frames.push(fn); },
@@ -103,7 +108,7 @@ function makePanel(savedName = '', probeRule = true) {
     },
   });
   vm.runInContext(script, context);
-  return {context, requests, sources, timeouts, documentEvents, frames,
+  return {context, requests, sources, timeouts, documentEvents, frames, flash,
     bind: () => resolveBinding(), initialPoll: () => resolveInitialPoll(),
     setOwnerKey: key => { ownerKey = key; },
     probe: () => { clock += 1000; vm.runInContext('checkOwnerWindow()', context); },
@@ -307,6 +312,54 @@ async function settle() {for (let i = 0; i < 40; i++) await Promise.resolve();}
   await settle();
   assert.equal(polls(), before + 2, 'a visible panel polls every second');
 
+  const connected = makePanel('iterm-agents:window:w1');
+  await settle();
+  const push = connected.sources.at(-1);
+  push.readyState = 1;
+  const baseline = connected.requests.length;
+  for (let i = 0; i < 9; i++) {
+    connected.advance(1000);
+    vm.runInContext('pollSessions()', connected.context);
+    await settle();
+  }
+  assert.equal(connected.requests.length, baseline, 'a healthy socket replaces fast polls');
+  connected.advance(1000);
+  vm.runInContext('pollSessions()', connected.context);
+  await settle();
+  assert.equal(connected.requests.length, baseline + 1, 'periodic reconciliation still runs');
+  push.emit('view-state', {search: 'two', repos: ['project'], groups: ['review']});
+  const searchValue = () => connected.context.document.getElementById('search').value;
+  assert.equal(searchValue(), 'two');
+  assert.ok(vm.runInContext("collapsedGroups.has('review')", connected.context));
+  connected.context.document.getElementById('search').value = 'one';
+  vm.runInContext('searchSessions()', connected.context);
+  connected.timeouts.find(timer => timer.ms === 150).fn();
+  assert.equal(push.health.search, 'one', 'save view on this panel connection');
+  push.emit('view-state', {search: 'old', repos: [], groups: []});
+  assert.equal(searchValue(), 'one');
+  connected.context.document.hidden = true;
+  push.emit('sessions-changed');
+  assert.equal(connected.requests.length, baseline + 1, 'hidden panels defer event reads');
+  connected.context.document.hidden = false;
+  connected.documentEvents.visibilitychange.forEach(fn => fn());
+  await settle();
+  assert.equal(connected.requests.length, baseline + 2, 'resuming reads immediately');
+  push.onerror();
+  connected.timeouts.find(timer => timer.ms === 3000).fn();
+  connected.sources.at(-1).onclose();
+  assert.equal(connected.timeouts.filter(timer => timer.ms === 6000).length, 1);
+
+  const racing = makePanel('iterm-agents:window:w1');
+  await settle();
+  let release;
+  racing.context.fetch = () => new Promise(resolve => { release = resolve; });
+  const read = vm.runInContext('loadSessions()', racing.context);
+  racing.sources.at(-1).emit('focus-changed', {window_id: 'w1', focused: ['two']});
+  release({json: async () => [{id: 'one', focused: true}, {id: 'two', focused: false}]});
+  await read;
+  assert.equal(vm.runInContext('allSessions.find(s => s.focused).id', racing.context), 'two',
+    'a slow HTTP read cannot undo a newer focus event');
+
   const stalled = makePanel('iterm-agents:window:w1');
   await settle();
   const previousHtml = vm.runInContext("document.getElementById('sessions').innerHTML", stalled.context);
@@ -338,7 +391,9 @@ async function settle() {for (let i = 0; i < 40; i++) await Promise.resolve();}
   };
   assert.ok(!(await flashHtml('awaiting_user')).includes('just-done'));
   await flashHtml('running');
-  assert.ok((await flashHtml('awaiting_user')).includes('just-done'));
+  await flashHtml('awaiting_user');
+  assert.equal(stalled.flash.done, true, 'running to done patches the existing card');
+  assert.equal(vm.runInContext('lastStates.size', stalled.context), 1);
 })().catch(error => {console.error(error); process.exitCode = 1;});
 """],
         input=json.dumps(script), text=True, capture_output=True, timeout=10,
@@ -418,7 +473,7 @@ function element(id) {
   return elements.get(id);
 }
 const context = vm.createContext({
-  AbortController, clearTimeout() {},
+  AbortController, clearTimeout() {}, CSS: {escape: String},
   document: {
     styleSheets: [],
     hasFocus: () => false,
@@ -609,7 +664,7 @@ assert.ok(element('count').textContent.includes('0 done'));
   assert.ok(!element('sessions').innerHTML.includes('class="agent '));
   escapeElements = 0;
   vm.runInContext("allSessions[0].label = 'new label'; filterSessions()", context);
-  assert.equal(escapeElements, 2, 'collapsed groups only escape the header');
+  assert.equal(escapeElements, 0, 'a hidden label update does not rebuild the header');
   vm.runInContext("toggleGroup('')", context);
   assert.ok(element('sessions').innerHTML.includes('new label'));
 
@@ -620,7 +675,9 @@ assert.ok(element('count').textContent.includes('0 done'));
     assert.equal(writes, before, 'interaction guards must defer replacement');
     assert.equal(escapeElements, 0);
     vm.runInContext(`${guard} = false; filterSessions()`, context);
-    assert.equal(writes, before + 1, 'deferred changes must render after the guard clears');
+    assert.equal(writes, before, 'deferred changes keep the rest of the list intact');
+    assert.ok(cards[0].innerHTML.includes(vm.runInContext('allSessions[0].name', context)),
+      'the edited card must render after the guard clears');
   }
 
   vm.runInContext('loadingSessions = false; hasSessionSnapshot = true', context);

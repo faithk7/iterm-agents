@@ -45,12 +45,15 @@ PANEL_CSS = """
   }
 """
 
-AGENT_MONITOR_HTML = """<!DOCTYPE html>
+AGENT_MONITOR_HTML = (
+    """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <style>
-""" + PANEL_CSS + """
+"""
+    + PANEL_CSS
+    + """
   body { padding: 8px; -webkit-user-select: none; user-select: none; }
   input { -webkit-user-select: text; user-select: text; }
   .header { display: flex; gap: 6px; margin-bottom: 8px; }
@@ -136,6 +139,7 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
   .agent.running { background: #393329; }
   .agent.awaiting-user { background: #253834; }
   .agent.selected { background: #204e70; }
+  .agent:active { box-shadow: inset 0 0 0 2px var(--ring); }
   .agent:hover, .agent.focused { background-image: linear-gradient(#ffffff0e, #ffffff0e); }
   .agent.focused, .drop-target { outline: 2px solid var(--ring); outline-offset: 1px; }
   .drop-before { box-shadow: 0 -2px var(--ring); }
@@ -301,6 +305,8 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
 
   <script>
     let allSessions = [];
+    let latestFocus = null;
+    let renderDeferred = false;
     // Running→done transitions flash the card once. The delay keeps a re-render
     // inside the flash window from restarting it.
     const lastStates = new Map();
@@ -317,6 +323,8 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
     let bindingWindow = null;
     let panelFocusEpoch = 0;
     let eventsSource = null;
+    let reconnectDelay = 3000;
+    let reconnectTimer = null;
 
     // Bound the entire request, including JSON decoding. The deadline also
     // releases callers if a stalled transport fails to honour cancellation.
@@ -410,7 +418,9 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
           if (!data.window_id || epoch !== panelFocusEpoch ||
               (stillOwner && !stillOwner())) return false;
           if (data.window_id === panelWindowId) return true;
+          if (panelWindowId) resetView();
           panelWindowId = data.window_id;
+          latestFocus = null;
           window.name = panelWindowPrefix + panelWindowId;
           hint.hidden = true;
           connectEvents();
@@ -475,6 +485,7 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
       if (!document.hidden) focusSearch();
     });
     setInterval(() => {
+      if (document.hidden) return;
       const hasFocus = document.hasFocus();
       if (hasFocus && !hadFocus) focusSearch();
       hadFocus = hasFocus;
@@ -552,7 +563,7 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
       const seq = ++pointerSeq;
       // Window changes can interrupt pointerup/click in the Toolbelt WebView.
       // Bound the render guard even when the release event never arrives.
-      setTimeout(() => { if (pointerSeq === seq) pointerDown = false; }, 1000);
+      setTimeout(() => releasePointer(seq), 1000);
       const card = e.target.closest && e.target.closest('.agent');
       cardPress = card && !ctxMenu && !labelEditorOpen && e.button === 0 &&
         !isSelectClick(e) && !e.target.closest('.label-editor') &&
@@ -560,13 +571,18 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
         ? {session: card.dataset.session, x: e.clientX, y: e.clientY, activated: false}
         : null;
     }, true);
+    function releasePointer(seq) {
+      if (pointerSeq !== seq) return;
+      pointerDown = false;
+      if (renderDeferred) renderSessions(filteredSessions());
+    }
     function matchesCardPress(e, card) {
       return cardPress && card?.dataset.session === cardPress.session &&
         Math.abs(e.clientX - cardPress.x) < 5 && Math.abs(e.clientY - cardPress.y) < 5;
     }
     document.addEventListener('pointerup', (e) => {
       const seq = pointerSeq;
-      setTimeout(() => { if (pointerSeq === seq) pointerDown = false; }, 300);
+      setTimeout(() => releasePointer(seq), 300);
       // Activate on release before an iTerm window switch can swallow the click.
       const card = e.target.closest?.('.agent');
       if (e.button === 0 && matchesCardPress(e, card) &&
@@ -587,6 +603,30 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
     // Collapsed repositories and groups persist across re-renders.
     const collapsedRepos = new Set();
     const collapsedGroups = new Set();
+    let viewEdited = false;
+    let viewTimer = null;
+    function resetView() {
+      clearTimeout(viewTimer);
+      viewEdited = false;
+      collapsedRepos.clear();
+      collapsedGroups.clear();
+      document.getElementById('search').value = '';
+    }
+
+    function saveView() {
+      if (!panelWindowId || eventsSource?.socket.readyState !== 1) return;
+      const message = JSON.stringify({
+        event: 'view-state', search: document.getElementById('search').value,
+        repos: [...collapsedRepos], groups: [...collapsedGroups],
+      });
+      if (new TextEncoder().encode(message).length < 32768) eventsSource.socket.send(message);
+    }
+
+    function viewChanged() {
+      viewEdited = true;
+      clearTimeout(viewTimer);
+      viewTimer = setTimeout(saveView, 150);
+    }
     let closingGroup = false;
     let dragging = null;
     let dropTarget = null;
@@ -605,6 +645,7 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
       if (groupToggle) {
         const id = groupToggle.closest('.custom-group').dataset.group;
         if (!collapsedGroups.delete(id)) collapsedGroups.add(id);
+        viewChanged();
         filterSessions(true);
         if (e.detail === 0) {
           document.querySelector(`.custom-group[data-group="${id}"] .group-toggle`)
@@ -1107,34 +1148,21 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
     async function markSessionRead(sessionId) {
       try {
         await panelRequest('/api/clear?session=' + encodeURIComponent(sessionId));
-      } catch(e) {}
+      } catch(e) {
+        showStatus('group-status', 'Could not mark the session as read.');
+        return;
+      }
       acknowledgeCard(sessionId);
-    }
-
-    // Mirror renderCard's done→idle output exactly — keeps markRendered()
-    // truthful without a DOM swap.
-    function markCardIdle(card) {
-      card.classList.remove('awaiting-user');
-      card.classList.add('idle');
-      const status = card.querySelector('.status');
-      if (status) status.innerHTML = '&#9675; idle';
     }
 
     function acknowledgeCard(sessionId) {
       const s = allSessions.find(x => x.id === sessionId);
       if (!s || s.agent_state !== 'awaiting_user') return;
-      const currentLayout = renderKey(filteredSessions()) === lastRenderedInput;
       s.agent_state = 'idle';
       s.awaiting_user = false;
-      const card = document.querySelector(`.agent[data-session="${sessionId}"]`);
-      if (card) markCardIdle(card);
-      if (s.group) {
-        const summary = document.querySelector(
-          `.custom-group[data-group="${s.group.id}"] .group-summary`);
-        if (summary) summary.textContent = groupSummary(
-          filteredSessions().filter(row => row.group?.id === s.group.id));
-      }
-      if (currentLayout) markRendered();
+      lastStates.set(sessionId, 'idle');
+      finishedAt.delete(sessionId);
+      renderSessions(filteredSessions());
     }
 
     function sessionCard(sessionId) {
@@ -1187,13 +1215,17 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
       try {
         await panelRequest('/api/label?session=' + encodeURIComponent(sessionId) +
                     '&label=' + encodeURIComponent(label));
-      } catch(e) {}
+      } catch(e) {
+        showStatus('group-status', 'Could not save the label.');
+        return;
+      }
       await loadSessions(true);
     }
 
     function toggleGroup(key) {
       if (collapsedRepos.has(key)) collapsedRepos.delete(key);
       else collapsedRepos.add(key);
+      viewChanged();
       filterSessions(true);
     }
 
@@ -1201,6 +1233,7 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
       for (const session of allSessions) {
         if (session.group) collapsedGroups.add(session.group.id);
       }
+      viewChanged();
       filterSessions(true);
     }
 
@@ -1213,6 +1246,7 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
         else collapsedRepos.add(key);
       }
       if (expand) collapsedGroups.clear();
+      viewChanged();
       filterSessions(true);
     }
 
@@ -1231,6 +1265,7 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
       }
       loadingSessions = true;
       const requestedWindowId = panelWindowId;
+      const requestedFocus = latestFocus;
       try {
         const url = panelUrl('/api/sessions');
         const {response: res, data: sessions} = await panelRequest(
@@ -1241,23 +1276,33 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
         // Old rows can predate this window. Only the native window snapshot
         // can invalidate its binding; never guess from a missing cached row.
         if (panelWindowId && res.headers?.get('X-Agents-Window') === 'missing') {
+          resetView();
           panelWindowId = '';
+          latestFocus = null;
           window.name = '';
           const hint = document.getElementById('focus-hint');
           hint.hidden = false;
           hint.textContent = 'Click here to enable the blue focus marker';
           connectEvents();
         }
+        const live = new Set();
         for (const s of sessions) {
+          live.add(s.id);
+          if (latestFocus && requestedFocus !== latestFocus) s.focused = latestFocus.has(s.id);
           if (lastStates.get(s.id) === 'running' && s.agent_state === 'awaiting_user')
             finishedAt.set(s.id, Date.now());
+          else if (s.agent_state !== 'awaiting_user') finishedAt.delete(s.id);
           lastStates.set(s.id, s.agent_state);
         }
-        allSessions = sessions;
-        for (const id of selectedSessions) {
-          if (!sessions.some(row => row.id === id)) selectedSessions.delete(id);
+        for (const id of lastStates.keys()) {
+          if (!live.has(id)) {
+            lastStates.delete(id);
+            finishedAt.delete(id);
+            selectedSessions.delete(id);
+          }
         }
-        filterSessions(force);
+        allSessions = sessions;
+        renderSessions(filteredSessions());
         hasSessionSnapshot = true;
         sessionFailures = 0;
         nextSessionRetryAt = 0;
@@ -1294,6 +1339,7 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
     }
 
     function searchSessions() {
+      viewChanged();
       if (document.getElementById('search').value) {
         for (const session of filteredSessions()) {
           collapsedRepos.delete(session.root_repo || '');
@@ -1308,17 +1354,53 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
       renderSessions(filteredSessions(), force);
     }
 
-    // The last HTML written. Identical renders skip the innerHTML swap —
-    // replacing the node under the cursor leaves WebKit showing a stale
-    // arrow until the next mouse event.
-    let lastRenderedHtml = '';
     let lastRenderedInput = '';
     let lastFocusedSessionId = '';
     let pendingFocusReveal = '';
+    const displayedRows = new Map();
 
+    // Rebuild only for structural changes. Keep cards under the pointer stable.
     function renderKey(sessions) {
-      return JSON.stringify([sessions, [...collapsedRepos].sort(), [...collapsedGroups].sort(),
-        [...selectedSessions].sort()]);
+      const layout = sessions.map(s => [
+        s.id, s.repo, s.root_repo, s.group, s.sidebar_position, s.group_position,
+      ]);
+      return JSON.stringify([
+        layout, [...collapsedRepos], [...collapsedGroups], [...selectedSessions],
+      ]);
+    }
+
+    function patchCards(sessions) {
+      const groups = new Map();
+      let cards;
+      for (const s of sessions) {
+        const prev = displayedRows.get(s.id);
+        const statusChanged = prev.agent_state !== s.agent_state;
+        const contentChanged = prev.name !== s.name || prev.path !== s.path ||
+          prev.branch !== s.branch || prev.label !== s.label || prev.agent_type !== s.agent_type;
+        if (!statusChanged && !contentChanged) continue;
+        if (statusChanged && s.group) groups.set(s.group.id, []);
+        cards ??= new Map(getAgentElements().map(el => [el.dataset.session, el]));
+        const card = cards.get(s.id);
+        displayedRows.set(s.id, {...s});
+        if (!card) continue;
+        const meta = stateMeta(s.agent_state);
+        if (contentChanged) card.innerHTML = cardBody(s, meta);
+        if (!statusChanged) continue;
+        for (const cls of ['running', 'idle', 'awaiting-user'])
+          card.classList.toggle(cls, cls === meta.cls);
+        if (!contentChanged) card.querySelector('.status').innerHTML = meta.icon + ' ' + meta.label;
+        const age = Date.now() - (finishedAt.get(s.id) ?? -Infinity);
+        card.classList.toggle('just-done', age < FLASH_MS);
+        if (age < FLASH_MS) card.style.setProperty('--flash-delay', -age + 'ms');
+      }
+      if (groups.size) {
+        for (const s of sessions) groups.get(s.group?.id)?.push(s);
+        for (const [id, rows] of groups) {
+          const summary = document.querySelector(
+            `.custom-group[data-group="${CSS.escape(id)}"] .group-summary`);
+          if (summary) summary.textContent = groupSummary(rows);
+        }
+      }
     }
 
     function buildHtml(sessions) {
@@ -1348,24 +1430,17 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
       return html;
     }
 
-    // After an optimistic DOM patch the DOM already matches a fresh render;
-    // claim it so the next identical render skips the swap (see above).
-    function markRendered() {
-      const sessions = filteredSessions();
-      lastRenderedHtml = buildHtml(sessions);
-      lastRenderedInput = renderKey(sessions);
-    }
-
     function renderSessions(sessions, force) {
       const focusedId = allSessions.find(s => s.focused)?.id || '';
       if (focusedId !== lastFocusedSessionId) {
         lastFocusedSessionId = focusedId;
         pendingFocusReveal = focusedId;
+        document.querySelectorAll('.agent').forEach(el =>
+          el.classList.toggle('current', el.dataset.session === focusedId));
       }
-      // pointerDown suppresses stray interval writes mid-click; renders a
-      // click handler asked for are safe — the click already dispatched.
-      // An open context menu or label editor is also left untouched.
-      if (force || (!pointerDown && !labelEditorOpen && !ctxMenu && !dragging)) {
+      // A deferred change may be the final event until the next fallback poll.
+      renderDeferred = !force && !!(pointerDown || labelEditorOpen || ctxMenu || dragging);
+      if (!renderDeferred) {
         const reveal = sessions.find(s => s.id === pendingFocusReveal);
         if (reveal) {
           collapsedRepos.delete(reveal.root_repo || '');
@@ -1375,13 +1450,12 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
         if (key !== lastRenderedInput) {
           const html = sessions.length ? buildHtml(sessions)
             : '<div class="no-results">No sessions found</div>';
-          if (html !== lastRenderedHtml) {
-            // A swap recreates the cards and restarts their animations; a
-            // wall-clock delay keeps the pulse in phase instead of jumping.
-            sessionsPanel.style.setProperty('--pulse-delay', `${-(Date.now() % 1600)}ms`);
-            sessionsPanel.innerHTML = html;
-            lastRenderedHtml = html;
-          }
+          // Keep pulses in phase across structural changes.
+          sessionsPanel.style.setProperty('--pulse-delay', `${-(Date.now() % 1600)}ms`);
+          sessionsPanel.innerHTML = html;
+          focusedIndex = -1;
+          displayedRows.clear();
+          for (const s of sessions) displayedRows.set(s.id, {...s});
           lastRenderedInput = key;
           const expand = sessions.length > 0 &&
             sessions.every(s => collapsedRepos.has(s.root_repo || ''));
@@ -1389,6 +1463,8 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
           repoToggle.title = expand ? 'Expand all repositories' : 'Collapse all repositories';
           repoToggle.setAttribute('aria-label', repoToggle.title);
           repoToggle.disabled = sessions.length === 0;
+        } else {
+          patchCards(sessions);
         }
         if (reveal) {
           const card = document.querySelector('.agent.current');
@@ -1408,9 +1484,11 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
       const awaiting = sessions.filter(s => s.agent_state === 'awaiting_user').length;
       document.getElementById('clear-all').disabled = awaiting === 0;
       const withAgent = sessions.filter(s => s.agent_type).length;
-      document.getElementById('count').textContent =
+      const count = document.getElementById('count');
+      const summary =
         sessions.length ? `${running} running / ${awaiting} done / ` +
         `${withAgent} agents / ${sessions.length} sessions` : '';
+      if (count.textContent !== summary) count.textContent = summary;
     }
 
     function renderGroup(repoName, repoPath, items) {
@@ -1456,8 +1534,7 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
       </div>`;
     }
 
-    function renderCard(s) {
-      const meta = stateMeta(s.agent_state);
+    function cardBody(s, meta) {
       const typeBadge = s.agent_type
         ? `<span class="agent-type ${s.agent_type}">${s.agent_type}</span>`
         : '';
@@ -1478,6 +1555,16 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
              ${labelChip}
            </div>`
         : '';
+      return `<div class="agent-top">
+          <span class="status">${meta.icon} ${meta.label}</span>
+          ${typeBadge}
+        </div>
+        ${nameLine}
+        ${branchLine}`;
+    }
+
+    function renderCard(s) {
+      const meta = stateMeta(s.agent_state);
       const flashAge = Date.now() - (finishedAt.get(s.id) ?? -Infinity);
       const flashing = flashAge < FLASH_MS;
       const current = s.focused ? ' current' : '';
@@ -1485,12 +1572,7 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
       const flashStyle = flashing ? ` style="--flash-delay:-${flashAge}ms"` : '';
       return `<div class="agent ${meta.cls}${current}${selected}${flashing ? ' just-done' : ''}"
                    data-session="${s.id}" draggable="true"${flashStyle}>
-        <div class="agent-top">
-          <span class="status">${meta.icon} ${meta.label}</span>
-          ${typeBadge}
-        </div>
-        ${nameLine}
-        ${branchLine}
+        ${cardBody(s, meta)}
       </div>`;
     }
 
@@ -1524,34 +1606,42 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
       try {
         await panelRequest('/api/clear');
         await loadSessions(true);
-      } catch(e) {}
+      } catch(e) {
+        showStatus('group-status', 'Could not clear done marks.');
+      }
     }
 
     async function focusSession(sessionId) {
       // Bind the source panel before a card click can activate another window.
       if (!panelWindowId) await bindPanelWindow();
       try {
-        await panelRequest('/api/focus?session=' + encodeURIComponent(sessionId));
-      } catch(e) {}
+        await panelRequest('/api/focus?session=' + encodeURIComponent(sessionId) +
+          '&window=' + encodeURIComponent(panelWindowId));
+      } catch(e) {
+        showStatus('group-status', 'Could not send the focus request.');
+        return;
+      }
       // Patch the card in place — the marker arrives via the event connection and the poll
       // confirms the rest; a forced rewrite churns the node under the cursor.
       acknowledgeCard(sessionId);
     }
 
     loadSessions();
-    // Polls drive the server's scans. A hidden panel (minimized, covered, on
-    // another Space) keeps slow polls so turns still get their done marks.
-    let lastPollAt = Date.now();
+    // Push carries changes. Keep the original cadence during socket outages.
     function pollSessions() {
-      if (document.hidden && Date.now() - lastPollAt < 5000) return;
-      lastPollAt = Date.now();
-      loadSessions();
+      if (renderDeferred && !document.hidden) renderSessions(filteredSessions());
+      const connected = eventsSource?.socket.readyState === 1 && !sessionFailures;
+      const interval = connected ? (document.hidden ? 30000 : 10000)
+        : (document.hidden ? 5000 : 1000);
+      if (Date.now() - lastSuccessfulPollAt >= interval) loadSessions();
     }
     setInterval(pollSessions, 1000);
     let frameRequestedAt = null;
     document.addEventListener('visibilitychange', () => {
       frameRequestedAt = null;
-      if (!document.hidden) pollSessions();
+      if (document.hidden) return;
+      if (!eventsSource) connectEvents();
+      loadSessions(true);
     });
 
     // SSE streams share WebKit's small HTTP connection pool with fetch.
@@ -1586,22 +1676,39 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
     }
 
     function connectEvents() {
+      clearTimeout(reconnectTimer);
       if (eventsSource) eventsSource.close();
       const scheme = window.location.protocol === 'https:' ? 'wss://' : 'ws://';
       const es = new PanelEvents(scheme + window.location.host + panelUrl('/api/ws'));
       eventsSource = es;
+      es.addEventListener('open', () => {
+        reconnectDelay = 3000;
+        if (viewEdited) saveView();
+        if (hasSessionSnapshot && !loadingSessions && !document.hidden) loadSessions(true);
+      });
+      es.addEventListener('view-state', e => {
+        if (viewEdited || !panelWindowId || eventsSource !== es) return;
+        const view = JSON.parse(e.data);
+        document.getElementById('search').value = view.search;
+        collapsedRepos.clear();
+        collapsedGroups.clear();
+        view.repos.forEach(key => collapsedRepos.add(key));
+        view.groups.forEach(id => collapsedGroups.add(id));
+        pendingFocusReveal = '';
+        renderSessions(filteredSessions());
+      });
+      es.addEventListener('focus-failed', () => {
+        showStatus('group-status', 'Could not activate that session. Try again.');
+      });
       // The event carries the focused session ids — toggle the marker in
       // place; a refetch would add a needless round trip to a fast path.
       es.addEventListener('focus-changed', (e) => {
         const data = JSON.parse(e.data);
         if (eventsSource !== es || !panelWindowId || data.window_id !== panelWindowId) return;
         const ids = new Set(data.focused || []);
+        latestFocus = ids;
         if (allSessions.every(s => !!s.focused === ids.has(s.id))) return;
-        const currentLayout = renderKey(filteredSessions()) === lastRenderedInput;
         allSessions.forEach(s => { s.focused = ids.has(s.id); });
-        document.querySelectorAll('.agent').forEach(el =>
-          el.classList.toggle('current', ids.has(el.dataset.session)));
-        if (currentLayout) markRendered();
         renderSessions(filteredSessions());
       });
       es.addEventListener('focus-search', () => {
@@ -1613,7 +1720,7 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
         clearFocus(getAgentElements());
       });
       es.addEventListener('sessions-changed', () => {
-        if (eventsSource === es) loadSessions();
+        if (eventsSource === es && !document.hidden) loadSessions();
       });
       // WebKit can keep handling messages while frame callbacks are stalled.
       es.addEventListener('health-check', () => {
@@ -1635,7 +1742,10 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
         if (eventsSource !== es) return;
         es.close();
         eventsSource = null;
-        setTimeout(() => { if (!eventsSource) connectEvents(); }, 3000);
+        reconnectTimer = setTimeout(() => {
+          if (!eventsSource) connectEvents();
+        }, reconnectDelay);
+        reconnectDelay = Math.min(30000, reconnectDelay * 2);
       };
     }
     connectEvents();
@@ -1645,3 +1755,4 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
   </script>
 </body>
 </html>"""
+)
