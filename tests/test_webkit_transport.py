@@ -327,16 +327,29 @@ function createGroup(id, name) {
   choose('New group…');
   enterName(name);
 }
-async function waitFor(condition, message) {
-  const deadline = performance.now() + 2000;
-  while (performance.now() < deadline) {
-    if (condition()) return;
-    await new Promise(resolve => setTimeout(resolve, 15));
-  }
-  throw new Error(message + ' ' + document.getElementById('group-status').textContent);
+function waitFor(condition, message) {
+  if (condition()) return;
+  // Detached WebKit views throttle polling timers even while the DOM is updating.
+  return new Promise((resolve, reject) => {
+    const observer = new MutationObserver(() => {
+      if (!condition()) return;
+      observer.disconnect();
+      clearTimeout(timer);
+      resolve();
+    });
+    const timer = setTimeout(() => {
+      observer.disconnect();
+      reject(new Error(message + ' ' + document.getElementById('group-status').textContent));
+    }, 2000);
+    observer.observe(document.body, {childList: true, subtree: true, attributes: true});
+  });
 }
 (async () => {
   await waitFor(() => card(4), 'initial cards');
+  const toolbar = [...document.querySelectorAll('.header-actions button')];
+  check(toolbar.length === 6 && toolbar.every(button =>
+    button.offsetTop === toolbar[0].offsetTop && button.offsetWidth >= 24),
+    'all toolbar actions fit on one row in the narrow sidebar');
   key(document.getElementById('search'), 'ArrowDown');
   key(document.activeElement, 'F10', true);
   check(document.querySelector('.ctx-item')?.textContent === 'Add to group…',

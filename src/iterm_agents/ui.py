@@ -2,68 +2,83 @@
 
 from __future__ import annotations
 
+PANEL_CSS = """
+  :root {
+    color-scheme: dark;
+    --canvas: #1e1e20;
+    --surface: #2d2d30;
+    --ink: #e6e5e3;
+    --muted: #b2b1b6;
+    --blue: #95cbfa;
+    --ring: #70b4ef;
+    --gold: #ebc781;
+    --mint: #79d7bd;
+    --radius: 13px;
+    --pill: 9999px;
+    --lift: inset 0 1px #ffffff0d, 0 3px 10px #0b0a101c, 0 12px 32px -8px #0b0a1012;
+    --spring: linear(0, .14, .435, .73, .943, 1.055, 1.102, 1.094, 1.064, 1.03, 1.007, .99, 1);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--canvas); color: var(--ink);
+    font: 12px -apple-system, BlinkMacSystemFont, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  button, input, select { font: inherit; color: inherit; border: 0; border-radius: var(--radius); }
+  button { background: transparent; cursor: pointer; }
+  button:disabled { opacity: .48; cursor: default; }
+  :focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+  input:where(:not([type="checkbox"])), select {
+    width: 100%; padding: 7px 12px; background: var(--surface);
+    box-shadow: inset 0 0 0 1px #ffffff14;
+  }
+  input::placeholder { color: var(--muted); }
+  input:not([type="checkbox"]):focus, select:focus {
+    outline: none; box-shadow: inset 0 0 0 1px var(--ring), 0 0 0 2px #70b4ef1c;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    button { transition: transform 410ms var(--spring), background-color 150ms ease; }
+    .refresh-btn:enabled:hover { transform: scale(1.05); }
+    button:enabled:active, .refresh-btn:enabled:active {
+      transform: scale(.95); transition-duration: 90ms;
+    }
+  }
+"""
+
 AGENT_MONITOR_HTML = """<!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <style>
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  body {
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-    font-size: 12px;
-    padding: 8px;
-    background: #1e1e1e;
-    color: #d4d4d4;
-    -webkit-user-select: none;
-    user-select: none;
-  }
+""" + PANEL_CSS + """
+  body { padding: 8px; -webkit-user-select: none; user-select: none; }
   input { -webkit-user-select: text; user-select: text; }
-  .header {
-    margin-bottom: 8px;
+  .header { display: flex; gap: 6px; margin-bottom: 8px; }
+  .header-actions {
+    display: flex; flex: 2; padding: 3px;
+    border-radius: var(--radius); background: var(--surface); box-shadow: var(--lift);
   }
-  .header-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
-  .layout-trigger { color: #d4d4d4; min-height: 24px; }
-  .layout-trigger { width: 27px; padding-inline: 0; }
-  #layout-status { overflow-wrap: anywhere; }
+  .header-actions:last-child { flex: 1; background: #283644; color: var(--blue); }
   .refresh-btn {
-    background: none; border: 1px solid #555; color: #888;
-    border-radius: 3px; padding: 2px 6px; cursor: pointer; font-size: 11px;
+    flex: 1; min-width: 0; height: 27px; display: grid; place-items: center;
+    border-radius: calc(var(--radius) - 3px);
   }
-  .refresh-btn:hover { color: #d4d4d4; border-color: #888; }
-  .refresh-btn:disabled { opacity: 0.4; cursor: default; }
-  .refresh-btn:disabled:hover { color: #888; border-color: #555; }
-  .refresh-btn svg { vertical-align: -2px; }
+  .refresh-btn:hover:enabled { background: #ffffff14; }
+  .refresh-btn svg { width: 15px; height: 15px; }
+  .refresh-btn:focus-visible { outline-offset: -1px; }
   #toggle-repositories:not([data-expand="true"]) .repo-expand-bar { display: none; }
-  .search-box {
-    width: 100%;
-    padding: 5px 8px;
-    margin-bottom: 8px;
-    background: #2d2d2d;
-    border: 1px solid #444;
-    border-radius: 4px;
-    color: #d4d4d4;
-    font-size: 12px;
-    outline: none;
+  .search { position: relative; margin-bottom: 8px; }
+  .search svg {
+    position: absolute; top: 50%; left: 11px; transform: translateY(-50%);
+    color: var(--muted); pointer-events: none;
   }
-  .search-box:focus { border-color: #569cd6; }
-  .search-box::placeholder { color: #666; }
-  .focus-hint {
-    display: block;
-    width: 100%;
-    margin-bottom: 8px;
-    padding: 5px 8px;
-    border: 1px solid #444;
-    border-radius: 4px;
-    background: transparent;
-    color: #569cd6;
-    font: inherit;
-    font-size: 11px;
-    text-align: left;
-    cursor: pointer;
+  #search { padding-left: 31px; text-overflow: ellipsis; }
+  .focus-hint, .connection-status {
+    width: 100%; padding: 7px 12px; margin-bottom: 8px; overflow-wrap: anywhere;
+    background: #ebc78118; color: var(--gold); border-radius: var(--radius); font-size: 11px;
   }
-  .focus-hint[hidden] { display: none; }
-  .connection-status { color: #d7ba7d; margin-bottom: 8px; font-size: 11px; }
-  .connection-status[hidden] { display: none; }
+  .focus-hint { background: #70b4ef18; color: var(--blue); }
+
   /* WebKit resolves :window-inactive from this WebView's own NSWindow, so the
      probe's scrollbar width reveals whether the panel's window is key. */
   #owner-probe {
@@ -76,60 +91,32 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
 
   /* Hand is scoped to card groups: a stale hit-test after click resolves to
      the group, keeping the pointer a hand over cards only, not page margins. */
-  .repo-group { margin-bottom: 10px; cursor: pointer; }
+  .repo-group { margin-bottom: 9px; cursor: pointer; }
   .repo-header {
-    position: sticky;
-    top: 0;
-    z-index: 1;
-    background: #1e1e1e;
-    font-size: 11px;
-    font-weight: 600;
-    color: #dcdcaa;
-    padding: 4px 0 6px 0;
-    border-bottom: 1px solid #333;
-    cursor: pointer;
-    display: flex;
-    align-items: center;
-    gap: 5px;
+    position: sticky; top: 0; z-index: 1;
+    display: flex; align-items: center; gap: 6px; padding: 5px 7px;
+    background: var(--canvas); color: #dfdcae; font-weight: 600;
+    border-radius: 10px;
   }
-  .repo-header .chevron {
-    color: #808080;
-    font-size: 13px;
-    line-height: 1;
-  }
-  .repo-header:hover .chevron { color: #d4d4d4; }
+  .repo-header span:first-child { overflow-wrap: anywhere; }
+  .chevron { color: var(--muted); line-height: 1; }
+  .repo-header:hover { background: var(--surface); }
   .custom-group {
-    margin: 5px 0 5px 2px;
-    padding-left: 2px;
-    border-left: 1px solid var(--group-color);
+    margin: 5px 0; padding: 4px;
+    border-radius: calc(var(--radius) + 4px);
+    background: color-mix(in srgb, var(--group-color) 16%, var(--canvas));
   }
   .custom-group-header {
-    position: relative;
-    display: flex;
-    align-items: center;
-    gap: 3px;
-    margin-bottom: 3px;
-    padding: 0 6px;
-    border-radius: 6px;
-    background: color-mix(in srgb, var(--group-color) 85%, #1e1e1e);
-    color: #1e1e1e;
+    position: relative; cursor: pointer; -webkit-user-drag: element;
+    border-radius: 10px;
+    background: color-mix(in srgb, var(--group-color) 85%, var(--canvas));
+    color: var(--canvas);
   }
   .group-toggle {
-    border: 0;
-    background: transparent;
-    color: inherit;
-    font: inherit;
-    display: flex;
-    flex: 1;
-    align-items: center;
-    gap: 4px;
-    min-width: 0;
-    padding: 5px 2px;
-    text-align: left;
-    font-size: 11px;
-    font-weight: 600;
-    cursor: inherit;
+    display: flex; align-items: center; gap: 5px; width: 100%; padding: 6px 9px;
+    border-radius: inherit; font-size: 11px; font-weight: 600;
   }
+  .group-toggle:hover { background: #ffffff1f; }
   .group-name {
     min-width: 0;
     overflow: hidden;
@@ -137,167 +124,85 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
     white-space: nowrap;
   }
   .group-summary {
-    margin-left: auto;
-    opacity: 0.7;
-    font-size: 10px;
-    font-weight: 400;
-    white-space: nowrap;
+    margin-left: auto; color: #1e1e20e6; font-size: 10px;
+    font-weight: 500; font-variant-numeric: tabular-nums; white-space: nowrap;
   }
-  .custom-group-header { cursor: pointer; -webkit-user-drag: element; }
-  .drop-target { outline: 1px solid #569cd6; outline-offset: 1px; }
-  .drop-before { box-shadow: 0 -2px #569cd6; }
-  .drop-after { box-shadow: 0 2px #569cd6; }
   .agent {
-    position: relative;
-    min-height: 39px;
-    padding: 5px 8px;
-    margin: 3px 0;
-    border-radius: 4px;
-    background: #2d2d2d;
-    border-left: 3px solid #808080;
-    cursor: pointer;
-    -webkit-user-drag: element;
-    transition: background 0.15s;
-    outline: none;
+    position: relative; min-height: 40px; padding: 6px 12px; margin-top: 5px;
+    border-radius: var(--radius);
+    background: var(--surface); box-shadow: var(--lift);
+    cursor: pointer; -webkit-user-drag: element;
   }
-  .agent:hover, .agent.focused { background: #383838; }
-  .agent.focused { outline: 1px solid #569cd6; }
-  /* The session shown in a window's current tab gets a bar just left of the
-     card, so it stays visible under the state's border color. */
+  .agent.running { background: #393329; }
+  .agent.awaiting-user { background: #253834; }
+  .agent.selected { background: #204e70; }
+  .agent:hover, .agent.focused { background-image: linear-gradient(#ffffff0e, #ffffff0e); }
+  .agent.focused, .drop-target { outline: 2px solid var(--ring); outline-offset: 1px; }
+  .drop-before { box-shadow: 0 -2px var(--ring); }
+  .drop-after { box-shadow: 0 2px var(--ring); }
   .agent.current::before {
-    content: '';
-    position: absolute;
-    left: -6px;
-    top: 4px;
-    bottom: 4px;
-    width: 3px;
-    border-radius: 50% / 3px;
-    background: #8b5cf6;
+    content: ''; position: absolute;
+    left: -4px; top: 22%; bottom: 22%; width: 3px;
+    border-radius: var(--pill); background: #9c8aff;
   }
-  .agent.running { border-left-color: #d7ba7d; background: linear-gradient(to bottom, #3a321a, #2d2d2d); }
-  .agent.running:hover, .agent.running.focused { background: linear-gradient(to bottom, #473d1f, #383838); }
-  /* A highlight sweeps down the running card's left bar. */
-  .agent.running::after {
-    content: '';
-    position: absolute;
-    left: -3px;
-    top: 0;
-    bottom: 0;
-    width: 3px;
-    border-radius: 4px 0 0 4px;
-    background: linear-gradient(to bottom, #b8860b 0%, #ffe680 25%, #b8860b 50%, #ffe680 75%, #b8860b 100%) 0 0 / 100% 200%;
-    animation: bar-shine 1.6s linear infinite;
-    animation-delay: var(--shine-delay, 0s);
-    pointer-events: none;
+  .agent-top, .branch-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 4px;
   }
-  /* Two peaks per 200% tile: one highlight is always on the bar, wrapping top to bottom. */
-  @keyframes bar-shine { from { background-position: 0 100%; } to { background-position: 0 0; } }
-  .agent.awaiting-user { border-left-color: #4ec9b0; background: linear-gradient(to bottom, #1f3a33, #2d2d2d); }
-  .agent.awaiting-user:hover, .agent.awaiting-user.focused { background: linear-gradient(to bottom, #25463d, #383838); }
-  .agent.idle { border-left-color: #555; }
-  .agent.selected, .agent.selected:hover { background: #094771; }
-  .agent-top {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
+  .status { font-weight: 600; font-size: 11px; color: var(--muted); }
+  .running .status { color: var(--gold); }
+  .awaiting-user .status { color: var(--mint); }
+  .done-mark { width: 12px; height: 12px; vertical-align: -2px; }
+  .running-dot {
+    display: inline-block; width: 7px; height: 7px; margin: 0 2px 1px;
+    background: currentColor; border-radius: 50%; box-shadow: 0 0 0 2px #ebc78125;
   }
-  .status { font-weight: bold; font-size: 11px; }
-  .running .status {
-    color: #d7ba7d;
-    background: linear-gradient(to right, #c8a24a 0%, #fff0a8 25%, #c8a24a 50%, #fff0a8 75%, #c8a24a 100%) 0 0 / 200% 100%;
-    -webkit-background-clip: text;
-    background-clip: text;
-    -webkit-text-fill-color: transparent;
-    animation: text-shine 1.6s linear infinite;
-    animation-delay: var(--shine-delay, 0s);
+  @media (prefers-reduced-motion: no-preference) {
+    .running-dot { animation: pulse 1.6s ease-in-out var(--pulse-delay, 0s) infinite; }
+    .agent.just-done { animation: done-glow .6s ease-out var(--flash-delay, 0s); }
   }
-  @keyframes text-shine { from { background-position: 100% 0; } to { background-position: 0 0; } }
-  .awaiting-user .status { color: #6fd3bf; }
-  .done-mark { width: 12px; height: 12px; vertical-align: middle; }
-  /* One-time flash when a session finishes. */
-  .agent.just-done { animation: done-glow 0.6s ease-out var(--flash-delay, 0s); }
-  .just-done .status { animation: done-text 0.6s ease-out var(--flash-delay, 0s); }
-  @keyframes done-glow { from { box-shadow: 0 0 10px 1px #4ec9b0; } to { box-shadow: 0 0 0 0 transparent; } }
-  @keyframes done-text { from { color: #d2fff6; } to { color: #6fd3bf; } }
-  @media (prefers-reduced-motion: reduce) {
-    .agent.running::after, .running .status, .agent.just-done, .just-done .status { animation: none; }
-  }
-  .idle .status { color: #808080; }
-  .agent-type {
-    font-size: 10px;
-    padding: 1px 5px;
-    border-radius: 3px;
-    background: #3c3c3c;
-    color: #aaa;
+  @keyframes pulse { 50% { transform: scale(.8); opacity: .65; } }
+  @keyframes done-glow { from { box-shadow: 0 0 12px #79d7bd70, inset 0 0 0 1px var(--mint); } }
+  .agent-type, .label {
+    font-size: 10px; line-height: 15px; font-weight: 500;
+    padding: 0 7px; border-radius: var(--pill);
+    background: #ffffff10; color: var(--muted);
   }
   .agent-type.agy { background: linear-gradient(to right, #234f85, #8d3043); color: #fff3f4; }
-  .agent-type.claude { background: #452c22; color: #e08a63; }
-  .agent-type.codex { background: #1a3a5c; color: #61afef; }
-  .agent-type.cursor { background: #2a2a4a; color: #b4b4f0; }
-  .agent-type.devin { background: #3a2a4a; color: #d4a4e8; }
-  .agent-type.kimi { background: #12233d; color: #5b87c9; }
-  .agent-type.qodercn { background: #14351e; color: #4ade80; }
+  .agent-type.claude { background: #57372c; color: #ffb18d; }
+  .agent-type.codex { background: #233f5c; color: var(--blue); }
+  .agent-type.cursor { background: #393953; color: #c7c7ff; }
+  .agent-type.devin { background: #48344f; color: #e0b5f1; }
+  .agent-type.kimi { background: #253450; color: #a1c2fc; }
+  .agent-type.qodercn { background: #214632; color: #89e2a7; }
   .label {
-    font-size: 10px;
-    padding: 1px 5px;
-    border-radius: 3px;
-    background: #3a3a28;
-    color: #dcdcaa;
-    max-width: 90px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    background: #dcdcaa16; color: #e6dfad; max-width: min(90px, 50%);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
-  .label-editor {
-    position: absolute;
-    top: 3px;
-    left: 6px;
-    right: 6px;
-    z-index: 10;
-  }
-  .label-editor input {
-    width: 100%;
-    background: #252526;
-    border: 1px solid #569cd6;
-    border-radius: 4px;
-    color: #d4d4d4;
-    font-size: 11px;
-    padding: 4px 6px;
-    outline: none;
-    box-shadow: 0 2px 8px rgba(0,0,0,0.5);
-  }
+  .label-editor { position: absolute; inset: 2px 4px auto; z-index: 10; }
+  .label-editor input { font-size: 11px; padding-block: 5px; }
   .ctx-menu {
     position: fixed;
     z-index: 20;
-    min-width: 110px;
-    padding: 3px 0;
-    background: #252526;
-    border: 1px solid #454545;
-    border-radius: 4px;
-    box-shadow: 0 4px 12px rgba(0,0,0,0.5);
+    min-width: min(135px, 95vw); padding: 6px;
+    background: #333338fa;
+    -webkit-backdrop-filter: blur(20px); backdrop-filter: blur(20px);
+    border-radius: var(--radius);
+    box-shadow: var(--lift), 0 10px 28px #09091138;
     outline: none;
     max-width: calc(100vw - 8px);
     max-height: calc(100vh - 8px);
     overflow: auto;
   }
   .ctx-item {
-    display: block;
-    width: 100%;
-    border: none;
-    background: transparent;
-    text-align: left;
-    padding: 4px 12px;
-    font-size: 11px;
-    color: #d4d4d4;
-    cursor: pointer;
-    overflow-wrap: anywhere;
+    display: block; width: 100%; text-align: left;
+    padding: 6px 10px; overflow-wrap: anywhere;
   }
-  .ctx-item:hover, .ctx-item:focus-visible { background: #094771; }
+  .ctx-item:hover, .ctx-item:focus-visible { background: #285576; }
   .ctx-item[data-icon]::before, .ctx-menu:has([data-icon]) .ctx-item:not([data-icon])::before {
     content: attr(data-icon);
     display: inline-block;
-    width: 16px;
-    color: #9da5b4;
+    width: 18px; line-height: 18px; margin-right: 6px;
+    border-radius: 50%; background: #ffffff0c; text-align: center; color: var(--muted);
   }
   .ctx-item:hover::before, .ctx-item:focus-visible::before { color: #fff; }
   .ctx-item[data-swatch]::before,
@@ -309,33 +214,17 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
     font-size: 11px;
     overflow-wrap: anywhere;
   }
-  .session-name { color: #d4d4d4; font-size: 11px; margin-top: 2px; }
-  .branch-row {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    margin-top: 2px;
-  }
+  .session-name { margin-top: 2px; overflow-wrap: anywhere; font-weight: 500; }
+  .branch-row { margin-top: 2px; }
   .branch {
-    color: #ce9178;
-    font-size: 11px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    color: #e2a68b; font-size: 11px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
-  .count {
-    font-size: 11px;
-    color: #808080;
-    margin-top: 8px;
-    padding-top: 8px;
-    border-top: 1px solid #333;
+  .count, .no-results {
+    color: var(--muted); padding: 6px 0; font-size: 11px; text-align: center;
+    font-variant-numeric: tabular-nums;
   }
-  .no-results {
-    color: #666;
-    font-style: italic;
-    padding: 16px 0;
-    text-align: center;
-  }
+  .no-results { padding: 16px 0; }
 </style>
 </head>
 <body>
@@ -351,25 +240,39 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
         </svg>
       </button>
       <button class="refresh-btn" id="clear-all" title="Mark all done as read"
-              onclick="clearAllDone()">&#10003;</button>
+              aria-label="Mark all done as read" onclick="clearAllDone()">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"
+             stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m3 8 3.2 3.2L13 4.5"/>
+        </svg>
+      </button>
       <button class="refresh-btn" id="toggle-repositories" title="Collapse all repositories"
               aria-label="Collapse all repositories" onclick="toggleCollapseAll()" disabled>
         <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor"
              stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M2 3.7A1.2 1.2 0 0 1 3.2 2.5h3.1l1.4 2h5.1A1.2 1.2 0 0 1 14 5.7v6.6a1.2 1.2 0 0 1-1.2 1.2H3.2A1.2 1.2 0 0 1 2 12.3Z"/>
+          <path d="M2 3.7A1.2 1.2 0 0 1 3.2 2.5h3.1l1.4 2h5.1
+                   A1.2 1.2 0 0 1 14 5.7v6.6a1.2 1.2 0 0 1-1.2 1.2H3.2A1.2 1.2 0 0 1 2 12.3Z"/>
           <path d="M6 9h4"/>
           <path class="repo-expand-bar" d="M8 7v4"/>
         </svg>
       </button>
-      <button class="refresh-btn" onclick="loadSessions()">&#8635;</button>
-      <button class="refresh-btn layout-trigger" title="Save Layout" aria-label="Save Layout"
+      <button class="refresh-btn" title="Refresh sessions" aria-label="Refresh sessions"
+              onclick="loadSessions()">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"
+             stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M13 6a5.4 5.4 0 1 0 .2 3.5M13 2.5V6H9.5"/>
+        </svg>
+      </button>
+    </span>
+    <span class="header-actions">
+      <button class="refresh-btn" title="Save Layout" aria-label="Save Layout"
               onclick="openLayoutPopup('save')">
         <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor"
              stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M3.5 2.5h7l2 2v9h-9zM5.5 2.5v3h4v-3M5.5 13.5v-5h5v5"/>
         </svg>
       </button>
-      <button class="refresh-btn layout-trigger" title="Resume" aria-label="Resume"
+      <button class="refresh-btn" title="Resume" aria-label="Resume"
               onclick="openLayoutPopup('resume')">
         <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor"
              stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -379,9 +282,14 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
       </button>
     </span>
   </div>
-  <input type="text" class="search-box" id="search"
-         placeholder="Search sessions and groups…"
-         oninput="searchSessions()">
+  <div class="search">
+    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor"
+         stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+      <circle cx="6.8" cy="6.8" r="4.8"/><path d="m10.5 10.5 3.5 3.5"/>
+    </svg>
+    <input type="text" id="search" aria-label="Search sessions and groups"
+           placeholder="Search sessions and groups…" oninput="searchSessions()">
+  </div>
   <button class="focus-hint" id="focus-hint" onclick="bindPanelWindow()"
           aria-live="polite">Click here to enable the blue focus marker</button>
   <div id="owner-probe" aria-hidden="true"><div style="height: 100px"></div></div>
@@ -1073,7 +981,8 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
     const menuIcons = [
       [/^Cancel/, '↩'], [/^Close/, '✕'], [/^Add .*group/, '⊕'], [/^New group/, '+'],
       [/^(Label|Rename)/, '✎'], [/^Focus/, '◎'], [/^Remove from group/, '⊖'],
-      [/^Ungroup/, '⊘'], [/^Mark as read/, '✓'], [/^Move up/, '↑'], [/^Move down/, '↓'],
+      [/^Ungroup/, '⊘'], [/^Mark as read/, '✓'], [/^Move to/, '⇥'],
+      [/^Move up/, '↑'], [/^Move down/, '↓'],
       [/^Change color/, '◐'], [/^Clear selection/, '↺'],
     ];
 
@@ -1150,7 +1059,8 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
           message = 'Changes applied. Could not save them for the next restart.';
         } else if (closing) {
           message = error.status === 409
-            ? `${change.group ? 'Group' : 'Selection'} changed or is closing. Check its sessions and try again.`
+            ? `${change.group ? 'Group' : 'Selection'} changed or is closing. ` +
+              'Check its sessions and try again.'
             : 'Could not confirm the close result. Check which sessions are still open.';
         } else if (movingPane) {
           if (error.status === 501) message = 'Upgrade iTerm2 to move panes.';
@@ -1467,13 +1377,14 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
             : '<div class="no-results">No sessions found</div>';
           if (html !== lastRenderedHtml) {
             // A swap recreates the cards and restarts their animations; a
-            // wall-clock delay keeps the shine in phase instead of jumping.
-            sessionsPanel.style.setProperty('--shine-delay', `${-(Date.now() % 1600)}ms`);
+            // wall-clock delay keeps the pulse in phase instead of jumping.
+            sessionsPanel.style.setProperty('--pulse-delay', `${-(Date.now() % 1600)}ms`);
             sessionsPanel.innerHTML = html;
             lastRenderedHtml = html;
           }
           lastRenderedInput = key;
-          const expand = sessions.length > 0 && sessions.every(s => collapsedRepos.has(s.root_repo || ''));
+          const expand = sessions.length > 0 &&
+            sessions.every(s => collapsedRepos.has(s.root_repo || ''));
           repoToggle.dataset.expand = String(expand);
           repoToggle.title = expand ? 'Expand all repositories' : 'Collapse all repositories';
           repoToggle.setAttribute('aria-label', repoToggle.title);
@@ -1569,8 +1480,11 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
         : '';
       const flashAge = Date.now() - (finishedAt.get(s.id) ?? -Infinity);
       const flashing = flashAge < FLASH_MS;
-      return `<div class="agent ${meta.cls}${s.focused ? ' current' : ''}${selectedSessions.has(s.id) ? ' selected' : ''}${flashing ? ' just-done' : ''}"
-                   data-session="${s.id}" draggable="true"${flashing ? ` style="--flash-delay:-${flashAge}ms"` : ''}>
+      const current = s.focused ? ' current' : '';
+      const selected = selectedSessions.has(s.id) ? ' selected' : '';
+      const flashStyle = flashing ? ` style="--flash-delay:-${flashAge}ms"` : '';
+      return `<div class="agent ${meta.cls}${current}${selected}${flashing ? ' just-done' : ''}"
+                   data-session="${s.id}" draggable="true"${flashStyle}>
         <div class="agent-top">
           <span class="status">${meta.icon} ${meta.label}</span>
           ${typeBadge}
@@ -1589,9 +1503,16 @@ AGENT_MONITOR_HTML = """<!DOCTYPE html>
     function stateMeta(state) {
       switch (state) {
         case 'running':
-          return { cls: 'running', icon: '&#9679;', label: 'running' };
+          return { cls: 'running', icon: '<span class="running-dot"></span>', label: 'running' };
         case 'awaiting_user':
-          return { cls: 'awaiting-user', icon: '<svg class="done-mark" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="5.2" stroke-width="1"/><path d="M3.3 6.3l1.9 1.9 3.5-4" stroke-width="1.5"/></svg>', label: 'done' };
+          return {
+            cls: 'awaiting-user', label: 'done',
+            icon: `<svg class="done-mark" viewBox="0 0 12 12" fill="none" stroke="currentColor"
+                        stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                     <circle cx="6" cy="6" r="5.2"/>
+                     <path d="M3.3 6.3l1.9 1.9 3.5-4" stroke-width="1.5"/>
+                   </svg>`,
+          };
         case 'idle':
           return { cls: 'idle', icon: '&#9675;', label: 'idle' };
         default:
