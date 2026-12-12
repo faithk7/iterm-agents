@@ -1,5 +1,6 @@
 """Regression checks for conversation hints and layout group persistence."""
 
+import json
 import shlex
 from pathlib import Path
 from types import SimpleNamespace
@@ -7,6 +8,7 @@ from unittest.mock import AsyncMock, call
 
 import iterm2
 import pytest
+from aiohttp import web
 
 from iterm_agents import layouts
 from iterm_agents.server import AgentMonitorServer
@@ -80,7 +82,7 @@ async def test_layout_only_round_trip_preserves_custom_groups(
         0,
         [
             {"id": "old-0", "root_repo": repo},
-            {"id": "old-1", "root_repo": repo},
+            {"id": "old-1", "root_repo": repo, "agent_type": "agy"},
             {"id": "other-window", "root_repo": repo},
         ],
     )
@@ -100,8 +102,13 @@ async def test_layout_only_round_trip_preserves_custom_groups(
     server._layout_hint.assert_not_awaited()
     assert storage.stat().st_mode & 0o777 == 0o600
 
-    snapshot = layouts.load_layout()
-    assert snapshot is not None
+    [snapshot] = layouts.load_history()
+    await server._edit_layout("save", {"window": "w1", "name": "  Backend  "})
+    latest, previous = (await server._edit_layout("load", {}))["history"]
+    assert latest["name"] == "Backend"
+    assert latest["panes"][1]["agent"] == "agy"
+    assert previous["id"] == snapshot["id"] != latest["id"]
+    assert previous["groups"] == snapshot["groups"]
     assert snapshot["groups"] == [
         {"root_repo": repo, "name": "Review", "color": "#569cd6", "members": ["old-1", "old-0"]},
     ]
@@ -160,7 +167,7 @@ async def test_restore_adds_all_saved_tabs_to_the_panel_window(
             {"root": shell, "active": "shell"},
         ],
     }
-    monkeypatch.setattr("iterm_agents.server.load_layout", lambda: snapshot)
+    monkeypatch.setattr("iterm_agents.server.load_history", lambda: [snapshot])
     restored_first = SimpleNamespace(session_id="new-first", async_activate=AsyncMock())
     restored_second = SimpleNamespace(session_id="new-second", async_activate=AsyncMock())
     restored_shell = SimpleNamespace(async_activate=AsyncMock())
@@ -205,3 +212,72 @@ async def test_restore_adds_all_saved_tabs_to_the_panel_window(
     assert restarted._item_order[(str(tmp_path), group["id"])] == [
         "session:new-second", "session:new-first",
     ]
+
+    create_tab.reset_mock(side_effect=True)
+    create_tab.return_value = SimpleNamespace(sessions=[restored_second])
+    resume.reset_mock()
+    restored_second.async_activate.reset_mock()
+    request = {"window": "owner", "layout": "saved", "selected": ["second"]}
+    for ids in ([], ["second", "second"], ["unknown"], ["first"], [None]):
+        with pytest.raises(layouts.LayoutError):
+            await server._edit_layout("restore", {**request, "panes": ids})
+    with pytest.raises(web.HTTPConflict):
+        await server._edit_layout("restore", {**request, "layout": "expired"})
+    create_tab.assert_not_awaited()
+    resume.assert_not_awaited()
+
+    # Restoring one pane from a previous save skips the other tab and its split.
+    monkeypatch.setattr("iterm_agents.server.load_history", lambda: [{"id": "new"}, snapshot])
+    server._groups.clear()
+    server._session_group_ids.clear()
+    await server._edit_layout("restore", {**request, "panes": ["second"]})
+    assert set(server._session_group_ids) == {"new-second"}
+    create_tab.assert_awaited_once()
+    restored_second.async_activate.assert_awaited()
+    resume.assert_awaited_once_with(None, restored_second, second)
+
+
+def test_history_import_and_retention(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    storage = tmp_path / "layout.json"
+    monkeypatch.setattr(layouts, "layout_path", lambda: storage)
+    assert layouts.load_history() == []
+    legacy = {"id": "old", "groups": [], "tabs": [], "active_tab": 0, "size": [800, 600]}
+    layouts.write_json(storage, legacy)
+    [first] = layouts.load_history()
+    assert first == {**legacy, "name": "", "saved_at": storage.stat().st_mtime}
+    for i in range(30):
+        layouts.save_layout({**first, "id": str(i)})
+    assert [item["id"] for item in layouts.load_history()] == [str(i) for i in reversed(range(30))]
+    stored = json.loads(storage.read_text())
+    assert stored["id"] == "29"
+    assert all("history" not in item for item in stored["history"])
+    storage.write_text("{")
+    with pytest.raises(layouts.LayoutError):
+        layouts.save_layout(first)
+    assert storage.read_text() == "{"
+
+
+def test_partial_selection_preserves_proportions_focus_and_group_order() -> None:
+    def pane(name, width, height=40):
+        return {"id": name, "size": [width, height]}
+
+    column = {"vertical": False, "children": [pane("a", 40, 10), pane("b", 40, 30)]}
+    root = {"vertical": True, "children": [column, pane("c", 60), pane("d", 80)]}
+    layout = {
+        "tabs": [
+            {"root": pane("e", 180), "active": "e"},
+            {"root": pane("f", 180), "active": "f"},
+            {"root": root, "active": "c"},
+        ],
+        "active_tab": 2,
+        "groups": [{"members": ["d", "a", "c", "f"]}, {"members": ["b", "e"]}],
+    }
+    result = layouts.select_panes(layout, {"a", "d", "f"})
+    assert result["active_tab"] == 1
+    assert result["tabs"] == [
+        layout["tabs"][1],
+        {"root": {"vertical": True, "children": [pane("a", 60), pane("d", 120)]}, "active": "a"},
+    ]
+    assert result["groups"] == [{"members": ["d", "a", "f"]}]
+    assert column["children"][0]["size"] == [40, 10]
+    assert layouts.select_panes(layout, {"f"})["active_tab"] == 0

@@ -40,7 +40,7 @@ from iterm_agents.layouts import (
     Pane,
     capture_tree,
     layout_path,
-    load_layout,
+    load_history,
     pane_profile,
     panes,
     parse_resume_hint,
@@ -48,6 +48,7 @@ from iterm_agents.layouts import (
     resume_command,
     resume_in_pane,
     save_layout,
+    select_panes,
     write_json,
 )
 from iterm_agents.models import AgentInfo, AgentState, AgentType, GitInfo, SessionGroup, SessionRow
@@ -1171,12 +1172,15 @@ class AgentMonitorServer:
         self._session_state.set_label(session_id, request.query.get("label", ""))
         return web.Response(text="ok")
 
-    async def _layout_panes(self, sessions: list[iterm2.session.Session]) -> dict[str, Pane]:
+    async def _layout_panes(
+        self, sessions: list[iterm2.session.Session], agents: dict[str, str]
+    ) -> dict[str, Pane]:
         async def read(session: iterm2.session.Session) -> Pane:
             path = await self._scan_session_variable(session, "path")
             return {
                 "id": session.session_id,
                 "title": session.name or "Terminal",
+                "agent": agents.get(session.session_id, ""),
                 "path": path if isinstance(path, str) and os.path.isabs(path) else "",
                 "size": [session.grid_size.width, session.grid_size.height],
                 "conversation": None,
@@ -1286,7 +1290,7 @@ class AgentMonitorServer:
         return web.json_response({"message": message})
 
     async def _handle_layout(self, request: web.Request) -> web.Response:
-        """Save or restore the panel's one local layout snapshot."""
+        """Save or restore a local layout snapshot."""
         if request.headers.get("Origin") != self.url.rstrip("/"):
             raise web.HTTPForbidden(text="Layout requests must come from the Agents panel.")
         if request.content_type != "application/json":
@@ -1341,7 +1345,7 @@ class AgentMonitorServer:
             if any(tab.minimized_sessions for tab in tabs):
                 raise LayoutError("Show all panes in this window before saving the layout.")
             agents = {row["id"]: row.get("agent_type", "") for row in self._scan_cache[1]}
-            metadata = await self._layout_panes(sessions)
+            metadata = await self._layout_panes(sessions, agents)
 
         if action == "inspect":
             hints = await asyncio.gather(*(
@@ -1354,6 +1358,9 @@ class AgentMonitorServer:
 
         if action == "save":
             assert window is not None
+            name = data.get("name", "")
+            if not isinstance(name, str) or len(name) > 80 or not name.isprintable():
+                raise LayoutError("Use a layout name of up to 80 characters.")
             hints_by_id = data.get("hints", {})
             if not isinstance(hints_by_id, dict) or not hints_by_id.keys() <= metadata.keys():
                 raise LayoutError("The selected panes changed. Open Save Layout again.")
@@ -1368,6 +1375,8 @@ class AgentMonitorServer:
                 metadata[pane_id]["conversation"] = conversation
             frame = await window.async_get_frame()
             saved: Layout = {
+                "name": name.strip(),
+                "saved_at": time.time(),
                 "id": uuid4().hex,
                 "size": [int(frame.size.width), int(frame.size.height)],
                 "active_tab": active_tab,
@@ -1383,20 +1392,39 @@ class AgentMonitorServer:
                 "conversations": len(hints_by_id),
             }
 
-        snapshot = await asyncio.to_thread(load_layout)
-        if snapshot is None:
-            if action == "load":
-                return {"layout": None}
-            raise LayoutError("Save a layout first.")
-        saved_panes = {pane["id"]: pane for tab in snapshot["tabs"] for pane in panes(tab["root"])}
-        conversations = {i: pane for i, pane in saved_panes.items() if pane["conversation"]}
+        history = await asyncio.to_thread(load_history)
         if action == "load":
-            return {"layout": {
-                "id": snapshot["id"], "tabs": len(snapshot["tabs"]), "panes": len(saved_panes),
-                "groups": len(snapshot["groups"]), "conversations": list(conversations.values()),
-            }}
-        if data.get("layout") != snapshot["id"]:
-            raise web.HTTPConflict(text="The saved layout changed. Open Resume again.")
+            return {
+                "history": [
+                    {
+                        "id": item["id"],
+                        "name": item["name"],
+                        "saved_at": item["saved_at"],
+                        "tabs": len(item["tabs"]),
+                        "groups": item["groups"],
+                        "panes": [p for tab in item["tabs"] for p in panes(tab["root"])],
+                    }
+                    for item in history
+                ]
+            }
+        snapshot = next((item for item in history if item["id"] == data.get("layout")), None)
+        if snapshot is None:
+            raise web.HTTPConflict(text="This layout is no longer saved. Open Resume again.")
+        saved_panes = {pane["id"]: pane for tab in snapshot["tabs"] for pane in panes(tab["root"])}
+        if "panes" in data:
+            ids = data["panes"]
+            if (
+                action != "restore"
+                or not isinstance(ids, list)
+                or not ids
+                or not all(isinstance(i, str) for i in ids)
+                or len(set(ids)) != len(ids)
+                or not set(ids) <= saved_panes.keys()
+            ):
+                raise LayoutError("Choose panes from this saved layout.")
+            snapshot = select_panes(snapshot, set(ids))
+            saved_panes = {i: saved_panes[i] for i in ids}
+        conversations = {i: pane for i, pane in saved_panes.items() if pane["conversation"]}
         selected = data.get("selected")
         if (
             not isinstance(selected, list)

@@ -257,6 +257,21 @@ With the panel focused, use `↑` / `↓` to select a session and `Enter` to jum
 to its pane. `Shift+F10` opens the action menu for the selected session or
 focused group header. `Escape` closes a menu or returns to search.
 
+### Save and resume custom groups
+
+**Save Layout** records the current window’s tabs, splits, folders and custom
+groups. Give the save an optional name. Choose **Save layout only** to reopen
+shells, or **Choose conversations** to include resume commands for specific
+Codex, Claude or Devin sessions. The latest 30 manual saves stay on this Mac
+in `~/Library/Application Support/iterm-agents/layout.json`.
+
+Open **Resume**, pick a saved layout by name or date, and use **Select all**
+to clear the initial selection. Check the groups you want, or expand a group
+and pick individual panes. Clear **Resume available conversations** to open
+only shells. Confirm to open the selection in new tabs in the current window.
+Existing tabs stay open. Empty tabs are skipped and the remaining panes share
+the space.
+
 ## Troubleshooting
 
 If the Agents sidebar is blank or frozen, right-click in a terminal pane and

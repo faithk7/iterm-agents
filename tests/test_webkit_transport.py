@@ -82,10 +82,11 @@ int main(int argc, char **argv) {
 
 
 @pytest.mark.parametrize(
-    ("mode", "resume_all"), [("save", False), ("resume", False), ("resume", True)],
+    ("mode", "selection"),
+    [("save", ""), ("resume", "one"), ("resume", "all"), ("resume", "group")],
 )
 async def test_layout_picker_in_separate_webview(
-    webkit_probe: Path, mode: str, resume_all: bool,
+    webkit_probe: Path, mode: str, selection: str,
 ) -> None:
     """The dialog submits pasted resume hints or the requested saved conversations."""
     server = AgentMonitorServer(connection=None)  # type: ignore[arg-type]
@@ -102,13 +103,22 @@ async def test_layout_picker_in_separate_webview(
         if action == "save":
             return {"tabs": 9, "groups": 5} if data["hints"] else {"tabs": 1, "groups": 0}
         if action == "load":
-            return {"layout": {
-                "id": "saved", "panes": 2, "groups": 1,
-                "conversations": [
-                    {**panes[0], "conversation": {"agent": "devin", "reference": "raft"}},
-                    {**panes[1], "conversation": {"agent": "claude", "reference": "Named session"}},
-                ],
-            }}
+            history = [
+                {
+                    "id": key, "name": key, "saved_at": 100, "tabs": 1,
+                    "groups": [{"name": "Review", "color": "#569cd6", "members": ["one", "two"]}],
+                    "panes": [
+                        {**panes[0], "conversation": {"agent": "devin", "reference": "raft"}},
+                        {**panes[1], "conversation": {"agent": "claude", "reference": "session"}},
+                        {"id": "shell", "title": "<b>Shell</b>", "path": "/tmp", "agent": "agy"},
+                    ],
+                }
+                for key in ("saved", "older")
+            ]
+            if selection == "group":
+                for pane in history[0]["panes"]:
+                    pane.pop("conversation", None)
+            return {"history": history}
         return {"warnings": []}
 
     server._edit_layout = edit
@@ -164,6 +174,7 @@ async function waitFor(condition, message) {
     press('Choose conversations', 'Finding conversations…');
     await waitFor(() => dialog.querySelectorAll('input[type=checkbox]').length === 2, 'picker');
     check(!dialog.querySelector('input:checked'), 'save choices are unchecked');
+    dialog.querySelector('#layout-name').value = 'Review';
     dialog.querySelectorAll('input[type=text]')[1].value = "claude --resume 'Named session'";
     dialog.querySelectorAll('input[type=checkbox]')[1].click();
     press('Save Layout', 'Saving layout…');
@@ -173,14 +184,37 @@ async function waitFor(condition, message) {
     check(statusText() === 'Loading saved layout…', 'Resume is visible while loading');
     check(!button('Cancel').disabled, 'Resume can be dismissed while loading');
     releaseLoad();
-    await waitFor(() => button('Restore with selected conversations'), 'restore choices');
-    check(!dialog.querySelector('input:checked'), 'restore choices are unchecked');
+    await waitFor(() => dialog.querySelector('.group-head'), 'restore choices');
+    const picker = dialog.querySelector('select');
+    check(picker.options.length === 2 && picker.value === 'saved', 'newest first');
     check(dialog.clientWidth >= 500 && dialog.scrollWidth === dialog.clientWidth, 'wide picker');
-    if (params.has('all')) {
-      press('Resume all', 'Restoring layout…');
+    check(dialog.textContent.includes('Shell only') && !dialog.querySelector('b'), 'shell title');
+    if (params.get('selection') === 'all') {
+      press('Resume selected', 'Restoring layout…');
+    } else if (params.get('selection') === 'group') {
+      check(dialog.textContent.includes('No conversations saved'), 'layout-only preview');
+      dialog.querySelector('#all-panes').click();
+      dialog.querySelector('.group-head input').click();
+      press('Restore selected', 'Restoring layout…');
     } else {
-      dialog.querySelectorAll('input[type=checkbox]')[1].click();
-      press('Restore with selected conversations', 'Restoring layout…');
+      picker.selectedIndex = 1;
+      picker.dispatchEvent(new Event('change'));
+      const all = dialog.querySelector('#all-panes');
+      all.click();
+      check(button('Restore selected').disabled, 'cannot restore an empty selection');
+      const group = dialog.querySelector('.group-head input');
+      group.click();
+      check(all.indeterminate && group.checked, 'select a whole group');
+      button('Expand all').click();
+      const rows = dialog.querySelectorAll('.pane-row');
+      rows[0].querySelector('input').click();
+      check(group.indeterminate && rows[0].querySelectorAll('input')[1].disabled,
+        'partial group');
+      dialog.querySelector('#resume-available').click();
+      check(button('Restore selected') && !rows[1].querySelectorAll('input')[1].checked,
+        'restore without launching');
+      rows[1].querySelectorAll('input')[1].click();
+      press('Resume selected', 'Restoring layout…');
     }
     await waitFor(() => !dialog.open, 'restore');
   }
@@ -200,7 +234,7 @@ async function waitFor(condition, message) {
     await site.start()
     server.port = runner.addresses[0][1]
     process = await asyncio.create_subprocess_exec(
-        str(webkit_probe), server.url + f"?mode={mode}&window=w1" + ("&all" if resume_all else ""),
+        str(webkit_probe), server.url + f"?mode={mode}&window=w1&selection={selection}",
         "540",
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
@@ -210,13 +244,19 @@ async function waitFor(condition, message) {
             b"layout measured", b"layout presented", b"DONE layouts worked",
         ], output.decode() + errors.decode()
         assert requests == ([
-            {"action": "save", "window": "w1", "hints": {}},
+            {"action": "save", "window": "w1", "name": "", "hints": {}},
             {"action": "inspect", "window": "w1"},
-            {"action": "save", "window": "w1", "hints": {"two": "claude --resume 'Named session'"}},
+            {"action": "save", "window": "w1", "name": "Review",
+             "hints": {"two": "claude --resume 'Named session'"}},
         ] if mode == "save" else [
             {"action": "load", "window": "w1"},
-            {"action": "restore", "window": "w1", "layout": "saved",
-             "selected": ["one", "two"] if resume_all else ["two"]},
+            {
+                "action": "restore", "window": "w1",
+                "layout": "older" if selection == "one" else "saved",
+                "panes": {"one": ["two"], "group": ["one", "two"],
+                          "all": ["one", "two", "shell"]}[selection],
+                "selected": {"one": ["two"], "group": [], "all": ["one", "two"]}[selection],
+            },
         ])
     finally:
         if process.returncode is None:

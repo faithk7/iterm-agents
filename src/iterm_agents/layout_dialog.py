@@ -157,7 +157,7 @@ LAYOUT_DIALOG_HTML = """<!DOCTYPE html>
     max-height: 100%; padding: 0; border: 0;
   }
   #layout-content { padding: 16px; }
-  #layout-title { outline: none; }
+  #layout-title { outline: none; margin-bottom: 8px; font-size: 16px; font-weight: 600; }
   #layout-choices:empty { display: none; }
   #layout-message { display: grid; margin-bottom: 8px; }
   #layout-message > p { grid-area: 1 / 1; overflow-wrap: anywhere; }
@@ -170,21 +170,59 @@ LAYOUT_DIALOG_HTML = """<!DOCTYPE html>
   .refresh-btn:hover { border-color: #a0a0a0; }
   .refresh-btn:active:not(:disabled) { background: #49494a; }
   .refresh-btn:disabled { opacity: .55; cursor: default; }
-  #layout-title { font-size: 13px; margin-bottom: 8px; }
   #layout-choices { margin-bottom: 8px; }
   #layout-actions {
     display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 5px; padding-top: 4px;
   }
   #layout-actions button:last-child:not(:only-child) { border-color: #569cd6; }
   .layout-choice { padding: 6px 0; border-top: 1px solid #444; }
-  .layout-choice label { display: flex; align-items: flex-start; gap: 6px; }
-  .layout-choice input[type="checkbox"] { margin-top: 2px; accent-color: #569cd6; }
   .layout-choice strong, .layout-choice small { display: block; overflow-wrap: anywhere; }
   .layout-choice small { color: #aaa; }
   .layout-choice input[type="text"] {
     display: block; margin-top: 4px; width: 100%; padding: 4px;
     color: inherit; background: #1e1e1e; border: 1px solid #555; border-radius: 3px;
   }
+  #layout-description, .group-head small, .pane-row small { color: #bbb; }
+  #layout-choices select, #layout-name {
+    width: 100%; padding: 6px 8px; color: inherit; font: inherit;
+    background: #303031; border: 1px solid #626262; border-radius: 5px;
+    min-height: 32px; color-scheme: dark;
+  }
+  #layout-name { margin-bottom: 8px; }
+  .group-list {
+    max-height: 290px; overflow: auto; background: #202021;
+    border: 1px solid #454546; border-radius: 6px;
+  }
+  .group-list section + section, .pane-row { border-top: 1px solid #39393a; }
+  .tree-toolbar, .group-head, .group-head button, .pane-row, #layout-choices label {
+    display: flex; align-items: center; gap: 7px;
+  }
+  .tree-toolbar, .pane-row { justify-content: space-between; }
+  .tree-toolbar, .resume-option { padding: 9px 0 6px; }
+  .tree-toolbar button, .group-head button {
+    cursor: pointer; font: inherit; color: inherit; background: none; border: none; padding: 0;
+  }
+  .tree-toolbar button { color: #8fc9fa; }
+  #layout-choices input[type="checkbox"] { accent-color: #569cd6; flex: none; }
+  #layout-choices label { cursor: pointer; }
+  .group-head { padding: 0 10px; background: #2e2e30; }
+  .group-head button { flex: 1; min-width: 0; height: 36px; }
+  .group-head button::before { content: '▸'; width: 10px; color: #bbb; }
+  .group-head button[aria-expanded="true"]::before { content: '▾'; }
+  .group-head small { margin-left: auto; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .dot { flex: 0 0 9px; height: 9px; border-radius: 50%; }
+  .pane-row { padding: 7px 10px 7px 30px; }
+  .pane-row label:first-child, .pane-row span { min-width: 0; }
+  .pane-row > :last-child { flex: none; font-size: 12px; }
+  .pane-row label:last-child { color: #9ed0fb; }
+  .pane-row strong, .pane-row small, .group-head strong {
+    display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  }
+  .pane-row strong { font-weight: 500; }
+  .pane-row small { font-size: 12px; }
+  #layout-actions span { margin-right: auto; align-self: center; color: #ccc; font-size: 12px; }
+  #layout-actions span ~ button:last-child { background: #176297; border-color: #4289bd; }
+  #layout-actions span ~ button:last-child:hover { background: #1a72af; }
 </style>
 </head>
 <body>
@@ -195,6 +233,8 @@ LAYOUT_DIALOG_HTML = """<!DOCTYPE html>
         <p id="layout-dialog-status" role="status"></p>
         <p id="layout-description"></p>
       </div>
+      <input id="layout-name" aria-label="Layout name" placeholder="Layout name (optional)"
+             maxlength="80" hidden>
       <div id="layout-choices"></div>
       <div id="layout-actions"></div>
     </section>
@@ -252,7 +292,8 @@ LAYOUT_DIALOG_HTML = """<!DOCTYPE html>
     async function runLayoutAction(action, fields, onSuccess) {
       if (layoutBusy) return;
       layoutBusy = action !== 'load';
-      const controls = layoutBusy ? layoutDialog.querySelectorAll('button, input') : [];
+      const controls = layoutBusy
+        ? layoutDialog.querySelectorAll('button:enabled, input:enabled, select:enabled') : [];
       if (layoutBusy) messages?.busyLayout?.postMessage(true);
       controls.forEach(control => { control.disabled = true; });
       layoutStatus({
@@ -279,33 +320,30 @@ LAYOUT_DIALOG_HTML = """<!DOCTYPE html>
       }
     }
 
-    function layoutChoice(pane, hintField) {
+    function paneLabel(pane) {
+      const label = document.createElement('label');
+      label.innerHTML = '<input type="checkbox"><span><strong></strong><small></small></span>';
+      const agent = pane.conversation?.agent || pane.agent;
+      const title = (agent ? agent + ' · ' : '') + pane.title;
+      label.querySelector('strong').textContent = title;
+      label.querySelector('small').textContent = pane.path || 'Folder unavailable';
+      label.title = title + ' — ' + pane.path;
+      return label;
+    }
+
+    function layoutChoice(pane) {
       const row = document.createElement('div');
       row.className = 'layout-choice';
-      const label = document.createElement('label');
-      const check = document.createElement('input');
-      check.type = 'checkbox';
-      const text = document.createElement('span');
-      const title = document.createElement('strong');
-      title.textContent = pane.conversation
-        ? pane.conversation.agent + ' · ' + pane.conversation.reference : pane.title;
-      const detail = document.createElement('small');
-      detail.textContent = pane.path || 'Folder unavailable';
-      text.append(title, detail);
-      label.append(check, text);
-      row.append(label);
-      if (hintField) {
-        const input = document.createElement('input');
-        input.type = 'text';
-        input.value = pane.hint;
-        input.placeholder = 'Paste resume command';
-        input.setAttribute('aria-label', 'Resume command for ' + pane.title);
-        input.spellcheck = false;
-        row.append(input);
-        hintField.input = input;
-      }
+      const label = paneLabel(pane);
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.value = pane.hint;
+      input.placeholder = 'Paste resume command';
+      input.setAttribute('aria-label', 'Resume command for ' + pane.title);
+      input.spellcheck = false;
+      row.append(label, input);
       document.getElementById('layout-choices').append(row);
-      return check;
+      return {id: pane.id, check: label.querySelector('input'), input};
     }
 
     function finishLayout(message) {
@@ -316,7 +354,9 @@ LAYOUT_DIALOG_HTML = """<!DOCTYPE html>
     function openSaveLayout() {
       if (layoutBusy) return;
       showLayoutDialog('Save Layout', 'Save any coding-agent conversations with this layout?');
-      const save = hints => runLayoutAction('save', {hints}, data => {
+      const name = document.getElementById('layout-name');
+      name.hidden = false;
+      const save = hints => runLayoutAction('save', {hints, name: name.value.trim()}, data => {
         const tabs = data.tabs + (data.tabs === 1 ? ' tab' : ' tabs');
         const groups = data.groups
           ? ` and ${data.groups} custom ${data.groups === 1 ? 'group' : 'groups'}` : '';
@@ -327,11 +367,7 @@ LAYOUT_DIALOG_HTML = """<!DOCTYPE html>
         ['Choose conversations', () => runLayoutAction('inspect', {}, data => {
           document.getElementById('layout-description').textContent =
             'Choose conversations to save, or paste a resume command for a pane.';
-          const fields = data.panes.map(pane => {
-            const field = {id: pane.id};
-            field.check = layoutChoice(pane, field);
-            return field;
-          });
+          const fields = data.panes.map(layoutChoice);
           layoutActions([['Save Layout', () => {
             const checked = fields.filter(field => field.check.checked);
             save(Object.fromEntries(checked.map(field => [field.id, field.input.value])));
@@ -342,41 +378,154 @@ LAYOUT_DIALOG_HTML = """<!DOCTYPE html>
 
     function openResumeLayout() {
       if (layoutBusy) return;
-      showLayoutDialog('Resume', '');
-      return runLayoutAction('load', {}, ({layout}) => {
+      showLayoutDialog('Layout history', '');
+      return runLayoutAction('load', {}, ({history}) => {
         const description = document.getElementById('layout-description');
-        if (!layout) {
+        if (!history.length) {
           description.textContent = 'Save a layout to resume it here.';
           return;
         }
-        const panes = layout.panes + (layout.panes === 1 ? ' saved pane' : ' saved panes');
-        const groups = layout.groups + (layout.groups === 1 ? ' custom group' : ' custom groups');
-        description.textContent = `Open in this window · ${panes}`;
-        if (layout.groups) description.textContent += ` · ${groups}`;
-        const choices = layout.conversations.map(pane => (
-          {id: pane.id, check: layoutChoice(pane)}
-        ));
-        const restore = (action, selected) => runLayoutAction(action,
-          {layout: layout.id, selected}, data => {
-            const message = action === 'resume' ? 'Conversation opened.' : 'Layout restored.';
-            finishLayout(data.warnings.length ? message + ' ' + data.warnings.join(' ') : message);
-          });
-        const selected = () => choices.filter(pane => pane.check.checked).map(pane => pane.id);
-        const actions = [['Restore layout only', () => restore('restore', [])]];
-        if (choices.length) {
-          actions.push(['Resume in new tab', () => {
-            const ids = selected();
-            if (ids.length === 1) restore('resume', ids);
-            else layoutStatus('Select one conversation to open in a new tab.');
-          }]);
-          actions.push(['Restore with selected conversations', () => {
-            const ids = selected();
-            if (ids.length) restore('restore', ids);
-            else layoutStatus('Select the conversations you want to resume.');
-          }]);
-          actions.push(['Resume all', () => restore('restore', choices.map(pane => pane.id))]);
+        const picker = document.createElement('select');
+        picker.setAttribute('aria-label', 'Saved layout');
+        for (const item of history) {
+          const when = new Date(item.saved_at * 1000).toLocaleString();
+          picker.add(new Option(item.name ? item.name + ' · ' + when : when, item.id));
         }
-        layoutActions(actions);
+        const choices = document.getElementById('layout-choices');
+        const tree = document.createElement('div');
+        choices.append(picker, tree);
+        function render() {
+          const layout = history[picker.selectedIndex];
+          const count = (n, label) => n + ' ' + label + (n === 1 ? '' : 's');
+          description.textContent = [
+            count(layout.tabs, 'tab'), count(layout.groups.length, 'group'),
+            count(layout.panes.length, 'pane'), 'Opens in new tabs',
+          ].join(' · ');
+          tree.innerHTML = `
+            <div class="tree-toolbar">
+              <label><input type="checkbox" id="all-panes">Select all</label>
+              <button type="button" id="expand">Expand all</button>
+            </div>
+            <div class="group-list"></div>
+            <label class="resume-option">
+              <input type="checkbox" id="resume-available">Resume available conversations
+            </label>`;
+          const list = tree.querySelector('.group-list');
+          const all = tree.querySelector('#all-panes');
+          const expand = tree.querySelector('#expand');
+          const resume = tree.querySelector('#resume-available');
+          const rows = [];
+          const groups = [];
+          const remaining = new Map(layout.panes.map(p => [p.id, p]));
+          function addGroup(name, color, members) {
+            const group = document.createElement('section');
+            group.innerHTML = `
+              <div class="group-head">
+                <input type="checkbox">
+                <button type="button" aria-expanded="false">
+                  <span class="dot"></span><strong></strong><small></small>
+                </button>
+              </div>
+              <div class="members" hidden></div>`;
+            const check = group.querySelector('input');
+            check.setAttribute('aria-label', 'Select ' + name);
+            const toggle = group.querySelector('button');
+            toggle.querySelector('.dot').style.backgroundColor = color;
+            toggle.querySelector('strong').textContent = name;
+            const tally = toggle.querySelector('small');
+            const body = group.querySelector('.members');
+            list.append(group);
+            const items = members.map(id => {
+              const pane = remaining.get(id);
+              remaining.delete(id);
+              const row = document.createElement('div');
+              row.className = 'pane-row';
+              const label = paneLabel(pane);
+              row.append(label);
+              const select = label.querySelector('input');
+              select.checked = true;
+              let launch;
+              if (pane.conversation) {
+                const label = document.createElement('label');
+                label.innerHTML = '<input type="checkbox" checked>Resume';
+                launch = label.querySelector('input');
+                label.title = pane.conversation.reference;
+                launch.setAttribute('aria-label', 'Resume ' + pane.title);
+                row.append(label);
+              } else {
+                const shell = document.createElement('small');
+                shell.textContent = 'Shell only';
+                row.append(shell);
+              }
+              body.append(row);
+              return {id, select, launch};
+            });
+            rows.push(...items);
+            groups.push({check, items, tally, toggle, body});
+            check.onchange = () => items.forEach(item => { item.select.checked = check.checked; });
+            toggle.onclick = () => {
+              body.hidden = !body.hidden;
+              sync();
+            };
+          }
+          for (const group of layout.groups) addGroup(group.name, group.color, group.members);
+          if (remaining.size) addGroup('Ungrouped', '#999', [...remaining.keys()]);
+          if (groups.length === 1) groups[0].body.hidden = false;
+          if (!rows.some(row => row.launch)) {
+            resume.parentElement.textContent = 'No conversations saved. Panes open as shells.';
+          }
+          all.onchange = () => rows.forEach(row => { row.select.checked = all.checked; });
+          expand.onclick = () => {
+            const open = groups.some(group => group.body.hidden);
+            groups.forEach(group => { group.body.hidden = !open; });
+            sync();
+          };
+          const selected = () => rows.filter(row => row.select.checked);
+          resume.onchange = () => {
+            for (const row of rows) if (row.launch) row.launch.checked = resume.checked;
+          };
+          layoutActions([['Resume selected', () => {
+            const chosen = selected();
+            runLayoutAction('restore', {
+              layout: layout.id,
+              panes: chosen.map(row => row.id),
+              selected: chosen.filter(row => row.launch?.checked).map(row => row.id),
+            }, data => finishLayout(['Layout restored.', ...data.warnings].join(' ')));
+          }]]);
+          const footer = document.getElementById('layout-actions');
+          const submit = footer.lastElementChild;
+          const summary = document.createElement('span');
+          summary.setAttribute('role', 'status');
+          footer.prepend(summary);
+          function mark(input, n, total) {
+            input.checked = !!total && n === total;
+            input.indeterminate = n > 0 && n < total;
+          }
+          function sync() {
+            const chosen = selected();
+            mark(all, chosen.length, rows.length);
+            for (const {check, items, tally, toggle, body} of groups) {
+              const n = items.filter(row => row.select.checked).length;
+              mark(check, n, items.length);
+              tally.textContent = n + ' / ' + items.length;
+              toggle.setAttribute('aria-expanded', String(!body.hidden));
+            }
+            expand.textContent = groups.some(g => g.body.hidden) ? 'Expand all' : 'Collapse all';
+            for (const row of rows) if (row.launch) row.launch.disabled = !row.select.checked;
+            const available = chosen.filter(row => row.launch);
+            const launches = available.filter(row => row.launch.checked).length;
+            resume.disabled = !available.length;
+            mark(resume, launches, available.length);
+            summary.textContent = count(chosen.length, 'pane') + ' · '
+              + count(launches, 'conversation');
+            submit.disabled = !chosen.length;
+            submit.textContent = launches ? 'Resume selected' : 'Restore selected';
+          }
+          tree.onchange = sync;
+          sync();
+        }
+        picker.onchange = render;
+        render();
       });
     }
 

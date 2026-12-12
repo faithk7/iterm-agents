@@ -47,6 +47,12 @@ curl -fsSL https://raw.githubusercontent.com/faithk7/iterm-agents/main/install.s
 - 按住 `Cmd`、`Ctrl` 或 `Shift` 点击可多选，`Esc` 取消
 - `Cmd+Shift+M` 打开当前窗口的面板并聚焦搜索框；`↑` / `↓` 选择，`Enter` 跳转
 
+### 保存布局与恢复分组
+
+点击 **Save Layout** 保存当前窗口的标签页、分屏、目录和自定义分组，可选填名称。**Save layout only** 仅保存布局。选择 **Choose conversations** 可为指定的 Codex、Claude 或 Devin 会话保存恢复命令。最近 30 次手动保存的布局保存在本机 `~/Library/Application Support/iterm-agents/layout.json`。
+
+点击 **Resume**，按名称或时间选择布局。默认全选，点击 **Select all** 可取消全选，再勾选想恢复的分组，或展开分组单独选择窗格。取消勾选 **Resume available conversations** 可只打开终端。确认后会在当前窗口新建标签页，跳过空标签页，按比例分配剩余空间，已有会话保持打开。
+
 ## 更新与卸载
 
 **更新**：再次运行安装命令，然后重启 iTerm2。

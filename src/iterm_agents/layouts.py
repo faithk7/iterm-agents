@@ -30,6 +30,7 @@ class Conversation(TypedDict):
 
 
 class Pane(TypedDict):
+    agent: str
     id: str
     title: str
     path: str
@@ -55,6 +56,8 @@ class GroupLayout(TypedDict):
 
 
 class Layout(TypedDict):
+    name: str
+    saved_at: float
     id: str
     size: list[int]
     active_tab: int
@@ -141,21 +144,83 @@ def layout_path() -> Path:
     return Path.home() / "Library/Application Support/iterm-agents/layout.json"
 
 
-def load_layout() -> Layout | None:
+def load_history() -> list[Layout]:
+    path = layout_path()
     try:
-        with layout_path().open() as stream:
-            layout: Layout = json.load(stream)
-        return layout
+        with path.open() as stream:
+            latest = json.load(stream)
+            history = latest.pop("history", [])
+            latest.setdefault("saved_at", os.fstat(stream.fileno()).st_mtime)
+            latest.setdefault("name", "")
+            return [latest, *history]
     except FileNotFoundError:
-        return None
-    except ValueError as error:
-        raise LayoutError(
-            "The saved layout could not be read. Save a fresh layout to replace it."
-        ) from error
+        return []
+    except (ValueError, AttributeError, TypeError) as error:
+        raise LayoutError("Could not read layout history. Check layout.json.") from error
 
 
 def save_layout(layout: Layout) -> None:
-    write_json(layout_path(), layout)
+    # Keep the latest snapshot at the top level for older monitors.
+    write_json(layout_path(), {**layout, "history": load_history()[:29]})
+
+
+def _extent(node: Pane | Split, axis: int) -> int:
+    if not is_split(node):
+        return max(1, cast(Pane, node)["size"][axis])
+    combine = sum if node["vertical"] == (axis == 0) else max
+    return combine(_extent(child, axis) for child in node["children"])
+
+
+def _prune(node: Pane | Split, keep: set[str], size: list[int]) -> Pane | Split | None:
+    if not is_split(node):
+        pane = cast(Pane, node)
+        return {**pane, "size": size} if pane["id"] in keep else None
+
+    children = [child for child in node["children"] if any(p["id"] in keep for p in panes(child))]
+    if not children:
+        return None
+    if len(children) == 1:
+        return _prune(children[0], keep, size)
+
+    # Divide the freed space in proportion to each surviving branch's original span.
+    axis = 0 if node["vertical"] else 1
+    spans = [_extent(child, axis) for child in children]
+    total = sum(spans)
+    result: list[Pane | Split] = []
+    offset = used = 0
+    for child, span in zip(children, spans, strict=True):
+        child_size = size.copy()
+        offset += span
+        edge = round(size[axis] * offset / total)
+        child_size[axis] = edge - used
+        used = edge
+        branch = _prune(child, keep, child_size)
+        assert branch is not None
+        result.append(branch)
+    return {"vertical": node["vertical"], "children": result}
+
+
+def select_panes(layout: Layout, keep: set[str]) -> Layout:
+    """Rebuild only the selected tabs, panes and group memberships."""
+    tabs: list[TabLayout] = []
+    active_tab = 0
+    for index, tab in enumerate(layout["tabs"]):
+        root = tab["root"]
+        if not all(p["id"] in keep for p in panes(root)):
+            subset = _prune(root, keep, [_extent(root, 0), _extent(root, 1)])
+            if subset is None:
+                continue
+            root = subset
+        if index == layout["active_tab"]:
+            active_tab = len(tabs)
+        active = tab["active"] if tab["active"] in keep else next(panes(root))["id"]
+        tabs.append({"root": root, "active": active})
+    groups: list[GroupLayout] = []
+    for group in layout["groups"]:
+        members = [member for member in group["members"] if member in keep]
+        if members:
+            groups.append({**group, "members": members})
+    return {**layout, "tabs": tabs, "active_tab": active_tab, "groups": groups}
 
 
 def write_json(path: Path, data: object) -> None:
