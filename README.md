@@ -1,107 +1,215 @@
 # iterm-agents
 
-[简体中文](README.md) | [English](README.en.md)
+**简体中文** · [English](README.en.md)
 
-![iterm-agents：五种智能体，一个面板。查看运行状态，跳转到已完成的会话](docs/promo-iterm-agents.png)
+在 iTerm2 侧栏里查看哪些编程智能体还在工作、哪些刚完成一轮任务。点击会话就能跳到对应窗格。保存窗口布局后，下次可以只打开需要的分组。
 
-在 iTerm2 工具栏（Toolbelt）里一眼看到所有 AI 编程智能体的状态：谁在运行、谁已完成、谁在空闲。点击会话即可跳到对应窗格，接手下一步
+[快速开始](#快速开始) · [使用面板](#使用面板) · [保存与恢复布局](#保存与恢复布局) · [常见问题](#常见问题)
 
-![完整的 iTerm2 窗口：左侧为终端窗格，右侧为 Agents 面板](docs/iterm-window.png)
+![iTerm2 窗口左侧有四个终端窗格，右侧的 Agents 面板按仓库列出各会话的状态](docs/iterm-window.png)
 
-支持 Claude Code、Codex、Cursor Agent、Devin CLI、Kimi Code、Qoder CN CLI 和 Antigravity CLI（`agy`）。
+## 快速开始
 
-- **实时状态**：`running`（处理中）、`done`（本轮刚结束）、`idle`（空闲）
-- **一键跳转**：点击会话，聚焦对应终端窗格
-- **按仓库分组**：worktree 归入主仓库，还可创建带名称和颜色的自定义分组
-- **搜索**：按会话、仓库、分组、分支或智能体查找
+需要 macOS、[iTerm2](https://iterm2.com/) 和 Git。请先安装并登录至少一款支持的命令行工具。
 
-所有数据都留在你的 Mac 上：监控程序读取本地进程、Git 仓库和 iTerm2 中可见的终端文本，面板服务只监听 `127.0.0.1`。
+**支持的命令行工具** · Claude Code、Codex、Cursor Agent、Devin CLI、Kimi Code、Qoder CN CLI 和 Antigravity CLI
 
-## 安装
+### 1. 配置 iTerm2
 
-需要 macOS 和 [iTerm2](https://iterm2.com/)，以及至少一个已安装并登录的智能体 CLI（iterm-agents 只监控，不会安装或启动它们）。
+- 按 `Cmd+,` 打开设置，在 **General → Magic** 中勾选 **Enable Python API**。
+- 选择 **iTerm2 → Install Shell Integration**，按提示完成安装。按 `Cmd+T` 新开一个标签页，方便面板读取仓库和分支信息。
 
-**1. 配置 iTerm2**
+### 2. 运行安装脚本
 
-- 按 `Cmd+,`，打开 **General → Magic**，勾选 **Enable Python API**
-- 选择 **iTerm2 → Install Shell Integration**，完成后按 `Cmd+T` 开一个新标签页（用于显示仓库和分支）
-
-**2. 在 iTerm2 中运行安装命令**
+在新标签页中执行以下命令。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/faithk7/iterm-agents/main/install.sh | bash
 ```
 
-脚本会自动配置 uv、Python 和依赖，并设置随 iTerm2 自动启动。默认装在 `~/.local/share/iterm-agents`，不需要 Homebrew 或 `sudo`。如果 `git --version` 报错，先运行 `xcode-select --install`。
+[安装脚本](install.sh) 会自动配置 uv、Python 和依赖，将程序装到 `~/.local/share/iterm-agents`，并设置随 iTerm2 启动。安装过程无需 Homebrew 或 `sudo`。
 
-**3. 重启 iTerm2**
+### 3. 查看第一个会话
 
-按 `Cmd+Q` 退出后重新打开，右侧会出现 **Agents** 面板（没有的话选择 **View → Show Toolbelt**）。在终端里运行 `claude`、`codex` 等智能体，面板就会显示它们。
+按 `Cmd+Q` 退出 iTerm2，再重新打开。每个窗口右侧都会出现 **Agents** 面板。如果面板隐藏了，选择 **View → Show Toolbelt**。
 
-## 使用
+进入项目目录，运行 `codex` 或 `claude` 等命令，发送一条提示。观察会话状态从 **running** 变为 **done**。点击卡片即可跳到对应窗格，同时清除完成标记。
 
-- **done** 只表示本轮已结束，不代表任务成功。点击会话会清除完成标记
-- 右键会话：添加标签、加入分组、标记为已读、上移或下移
-- 拖动卡片或分组标题可调整顺序；把卡片拖到分组上即可加入
-- 右键分组标题：改名、换颜色、解散分组（保留会话），或在确认后关闭组内所有会话
-- 按住 `Cmd`、`Ctrl` 或 `Shift` 点击可多选，`Esc` 取消
-- `Cmd+Shift+M` 打开当前窗口的面板并聚焦搜索框；`↑` / `↓` 选择，`Enter` 跳转
+## 使用面板
 
-### 保存布局与恢复分组
+| 状态 | 含义 |
+| --- | --- |
+| `running` | 智能体正在处理当前任务。 |
+| `done` | 本轮已结束。请到窗格中查看输出，确认任务是否成功。 |
+| `idle` | 监控程序当前未检测到任务在运行。 |
 
-点击 **Save Layout** 保存当前窗口的标签页、分屏、目录和自定义分组，可选填名称。**Save layout only** 仅保存布局。选择 **Choose conversations** 可为指定的 Codex、Claude 或 Devin 会话保存恢复命令。最近 30 次手动保存的布局保存在本机 `~/Library/Application Support/iterm-agents/layout.json`。
+右键点击卡片，选择 **Label…** 添加临时标签。想留在当前窗格时，选择 **Mark as read** 即可清除完成标记。
 
-点击 **Resume**，按名称或时间选择布局。默认全选，点击 **Select all** 可取消全选，再勾选想恢复的分组，或展开分组单独选择窗格。取消勾选 **Resume available conversations** 可只打开终端。确认后会在当前窗口新建标签页，跳过空标签页，按比例分配剩余空间，已有会话保持打开。
+### 查找会话
 
-## 更新与卸载
+按 `Cmd+Shift+M` 打开当前窗口的面板并聚焦搜索框。可以输入会话名、仓库名、分支、路径、分组名或智能体名称。
 
-**更新**：再次运行安装命令，然后重启 iTerm2。
+| 快捷键 | 操作 |
+| --- | --- |
+| `↑` / `↓` | 在搜索结果中选择会话 |
+| `Enter` | 跳到选中的窗格 |
+| `Shift+F10` | 打开选中会话或当前分组标题的菜单 |
+| 按住 `Cmd`、`Ctrl` 或 `Shift` 点击 | 多选卡片，批量操作 |
+| `Esc` | 关闭菜单，或清除选择并返回搜索框 |
 
-**卸载**：
+### 按仓库整理会话
 
-```bash
-rm "$HOME/Library/Application Support/iTerm2/Scripts/AutoLaunch/iterm-agents.py"
-pkill -f 'bin/iterm-agents'
-rm -rf "$HOME/.local/share/iterm-agents"
-```
+同一仓库的 Git worktree 会归到主仓库下。右键点击一张卡片，选择 **Add to group… → New group…**，给分组取名。把同一仓库的其他卡片拖到分组标题中央，即可加入该组。
 
-只想关闭自动启动时，只删第一行的脚本即可，之后仍可手动运行 `"$HOME/.local/share/iterm-agents/venv/bin/iterm-agents"`。
+- 拖动卡片或分组标题可**调整侧栏顺序**，也可以在右键菜单里选择 **Move up** 或 **Move down**。
+- 要**移动终端窗格**，按住 `Option`，将卡片拖到组内某个会话上。窗格会移到该会话所在的标签页。也可以右键选择 **Move to grouped tab…**。
+- 多选后，右键点击任一选中的卡片即可**批量操作**。可以把同一仓库的会话加入分组，也可以批量移出分组或关闭会话。
+- 点击组名可**折叠分组**，右键可改名或换颜色。选择 **Ungroup sessions…** 可解散分组并保留窗格。选择 **Close group…** 并确认后，会关闭组内的终端会话。
 
-当前可见面板的 JavaScript 或动画帧回调停滞超过一分钟时，监控程序会再次检查，确认后自动重建面板。如果面板仍然空白，可在终端窗格内右键选择 **Reload Agents Panel**，或运行 `"$HOME/.local/share/iterm-agents/venv/bin/iterm-agents" --reload-panel`。重建会保留终端会话、分组和标签，并恢复各窗口最近同步的搜索和折叠状态。搜索和折叠状态只保存在内存中，关闭窗口或重启监控程序后清除。
+重启监控程序后，仍在运行的会话会保留分组和排列顺序。临时标签会在会话结束或监控程序重启时清除。
 
-不想自动启动时，可以保持 `iterm-agents` 命令在一个标签页里运行，按 `Ctrl+C` 停止。需要固定端口时加 `--port 50123`。
+## 保存与恢复布局
+
+### 保存窗口
+
+点击 **Save Layout** 可保存当前窗口的标签页、分屏、工作目录和分组。可以给布局取个名字，再选择下次要恢复的内容。
+
+| 保存方式 | 恢复时会打开什么 |
+| --- | --- |
+| **Save layout only** | 在原工作目录打开终端。 |
+| **Choose conversations** | 打开终端并继续选中的 Codex、Claude Code 或 Devin 对话。 |
+
+选择 **Choose conversations** 后，勾选需要的对话。如果恢复命令为空，粘贴对应命令，再点击 **Save Layout**。
+
+### 恢复整个布局、分组或单个窗格
+
+1. 点击 **Resume**，按名称或时间选择布局。
+2. 保持默认全选即可恢复整个窗口。只想恢复一个分组时，取消勾选 **Select all**，再勾选需要的分组。展开分组可以单独选择窗格。
+3. 如果只想打开终端，取消勾选 **Resume available conversations**。点击 **Resume selected** 继续对话，或点击 **Restore selected** 仅恢复窗格。
+
+选中的窗格会在当前窗口的新标签页中打开，原有标签页会保留。监控程序会跳过空标签页，按比例为其余窗格分配空间。
+
+## 常见问题
+
+| 遇到的问题 | 处理方法 |
+| --- | --- |
+| 安装时提示找不到 Git | 运行 `xcode-select --install`，完成安装后重新运行安装脚本。 |
+| 找不到面板 | 按 `Cmd+Shift+M`，检查是否已启用 Python API，再尝试[手动启动](#手动启动)。 |
+| 面板空白或卡住 | 在**终端窗格内**右键点击，选择 **Reload Agents Panel**。 |
+| 显示 **Updates paused** | 面板正在重连，暂时显示上次获取的状态。如果一直没有恢复，重新加载面板。 |
+| 看不到仓库或分支 | 安装 [Shell Integration](https://iterm2.com/documentation-shell-integration.html)，新开标签页并进入 Git 仓库。 |
+| 找不到智能体或状态有误 | 查看[支持的进程和检测方式](#检测原理)。 |
+| 提示 `already running` | 监控程序已启动，按 `Cmd+Shift+M` 打开面板。 |
 
 <details>
-<summary>从源码安装（开发者）</summary>
+<summary>从终端重新加载面板</summary>
 
-先完成上面的 iTerm2 配置，再在 iTerm2 中执行：
-
-```bash
-git clone https://github.com/faithk7/iterm-agents.git
-cd iterm-agents
-uv sync
-uv run iterm-agents                       # 手动运行；Ctrl+C 停止
-uv run iterm-agents --install-autolaunch  # 可选：随 iTerm2 自动启动
-```
-
-也可以用本地仓库运行安装脚本：`bash install.sh --source .`（`--no-autolaunch` 不设置自动启动，`--force-autolaunch` 覆盖已有的启动脚本，`--help` 查看全部选项）。
-
-开发命令：
+监控程序运行时，可以执行以下命令。从源码启动的用户可在仓库目录中运行 `uv run iterm-agents --reload-panel`。
 
 ```bash
-uv run pytest            # 测试
-uv run ruff check src/   # lint
-uv run mypy src/         # 类型检查
+"$HOME/.local/share/iterm-agents/venv/bin/iterm-agents" --reload-panel
 ```
 
-模块职责与数据流见 [Python 架构说明](docs/architecture.md)。
+当前可见的面板卡住超过一分钟时，监控程序会再次检查，确认后自动重建面板。重新加载会保留会话、分组、标签和完成标记，并恢复各窗口最近同步的搜索内容和折叠状态。关闭窗口或重启监控程序后，搜索内容和折叠状态会清除。
 
 </details>
 
 ## 检测原理
 
-通过本地 CLI 进程识别智能体会话，再结合子进程、系统活动信号和终端屏幕提示判断是否在处理任务；从运行转为空闲时显示 **done**。屏幕提示目前只匹配英文文本。细节见[进程检测](src/iterm_agents/detector.py)和[屏幕信号](src/iterm_agents/screen_signals.py)。
+监控程序在 Mac 上读取本地进程、Git 仓库信息和终端可见文本。面板服务只监听 `127.0.0.1`。检测范围限于本地 iTerm2 会话，暂不支持通过 SSH 运行的远程智能体或桌面应用。
 
-## 致谢与许可证
+监控程序根据子进程、系统活动和终端里的英文提示判断一轮任务何时结束。命令行工具升级后，提示文字可能发生变化。
 
-本项目衍生自 [@mkusaka](https://github.com/mkusaka) 的 [it2ag](https://github.com/mkusaka/it2ag)，详见 [NOTICE](NOTICE)。许可证 GPL-2.0，见 [LICENSE](LICENSE)。
+<details>
+<summary>支持的进程和检测细节</summary>
+
+| 智能体 | 可识别的进程 |
+| --- | --- |
+| Claude Code | `claude`、`claude/versions/<version>` 下的原生程序，或通过 Node 运行的 `@anthropic-ai/claude-code/cli.js` |
+| Codex | `codex` |
+| Cursor Agent | `cursor-agent`，或通过 `node` / `agent` 运行的 Cursor Agent `index.js` |
+| Devin CLI | `devin` |
+| Kimi Code | `kimi` 或 `kimi-code` |
+| Qoder CN CLI | `qodercn` 或 `qoderclicn` |
+| Antigravity CLI | `agy` 或 `antigravity` |
+
+以 Claude Code 为例，监控程序会检查 `caffeinate` 子进程。该进程退出后，如果界面仍显示加载动画和计时器，面板会继续显示 **running**。从未启动过 `caffeinate` 的任务可能会漏检。
+
+详见[进程检测](src/iterm_agents/detector.py)、[屏幕信号](src/iterm_agents/screen_signals.py)和[监控诊断](docs/architecture.md#measuring-changes)。
+
+</details>
+
+### 本地数据
+
+监控程序在 `~/Library/Application Support/iterm-agents/` 中保存两个文件。
+
+- `layout.json` 记录最近 30 份手动保存的布局，以及你选中的对话标识。
+- `sidebar.json` 保存当前会话的自定义分组、组内成员和卡片顺序。
+
+## 更新、启动与卸载
+
+更新时，重新运行[安装脚本](#2-运行安装脚本)，然后退出并重新打开 iTerm2。自动启动脚本会按安装时记录的绝对路径查找程序。
+
+### 手动启动
+
+```bash
+"$HOME/.local/share/iterm-agents/venv/bin/iterm-agents"
+```
+
+监控程序运行期间请保持此标签页打开，按 `Ctrl+C` 可停止。默认自动选择空闲端口，如需指定端口，在命令后加上 `--port 50123`。
+
+<details>
+<summary>关闭自动启动或卸载</summary>
+
+要关闭自动启动，删除启动脚本后重启 iTerm2。
+
+```bash
+rm "$HOME/Library/Application Support/iTerm2/Scripts/AutoLaunch/iterm-agents.py"
+```
+
+要卸载默认安装的程序，还需停止监控程序并删除安装目录。如果安装时指定了 `--install-dir`，请将下面的路径替换为实际安装目录。
+
+```bash
+pkill -f 'bin/iterm-agents$'
+rm -rf "$HOME/.local/share/iterm-agents"
+```
+
+以上操作会保留[本地数据](#本地数据)。
+
+</details>
+
+## 开发
+
+配置好 iTerm2 后，安装 [uv](https://docs.astral.sh/uv/getting-started/installation/)，在 iTerm2 标签页中运行以下命令。
+
+```bash
+git clone https://github.com/faithk7/iterm-agents.git
+cd iterm-agents
+uv sync
+uv run iterm-agents
+```
+
+修改 `src/` 后，重启监控程序即可加载新代码。同一时间只能运行一个实例。
+
+<details>
+<summary>从本地仓库安装并配置自动启动</summary>
+
+- `bash install.sh --source .` 会从当前仓库安装一份副本，修改代码后需要重新安装。加上 `--no-autolaunch` 可跳过自动启动配置，`--force-autolaunch` 可替换现有启动脚本。运行 `bash install.sh --help` 查看全部选项。
+- `uv run iterm-agents --install-autolaunch` 会让 iTerm2 直接从当前仓库启动程序。请保留仓库和 `.venv`。移动仓库后，重新创建虚拟环境，再运行 `uv run iterm-agents --install-autolaunch --force`。
+
+</details>
+
+### 运行检查
+
+```bash
+uv run pytest -q
+uv run ruff check src/
+uv run mypy src/
+```
+
+模块职责、数据流和性能检查方法见 [Python 架构说明](docs/architecture.md)。
+
+---
+
+本项目衍生自 [@mkusaka](https://github.com/mkusaka) 的 [it2ag](https://github.com/mkusaka/it2ag)。
+[GPL-2.0 许可证](LICENSE) · [版权声明](NOTICE)

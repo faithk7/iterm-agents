@@ -1,363 +1,263 @@
 # iterm-agents
 
-[简体中文](README.md) | [English](README.en.md)
+[简体中文](README.md) · **English**
 
-![iterm-agents: Five agents. One view. Know what's running. Jump to what's finished.](docs/promo-iterm-agents.png)
+See which coding agents are working and which have finished a turn, right in
+iTerm2. Click a session to jump to its pane, or save a window layout and reopen
+just the groups you need later.
 
-An iTerm2 toolbelt panel that watches your terminal sessions and shows which
-coding agents are running, including Claude Code, Codex, Cursor Agent, Devin,
-Kimi Code, Qoder CN, and Antigravity CLI. See at a glance which turn is still
-working and which just finished, then click through to that pane.
+[Quick start](#quick-start) · [Using the panel](#using-the-panel) · [Save and restore layouts](#save-and-restore-layouts) · [Troubleshooting](#troubleshooting)
 
-![The full iTerm2 window with terminal panes and the Agents toolbelt on the right](docs/iterm-window.png)
-
-## Supported agents
-
-| Agent        | Detected process                                     |
-| ------------ | ---------------------------------------------------- |
-| Claude Code  | `claude`, native `claude/versions/<version>`, or Node on `@anthropic-ai/claude-code/cli.js` |
-| Codex        | `codex`                                              |
-| Cursor Agent | `cursor-agent` (or `node`/`agent` on its `index.js`) |
-| Devin CLI    | `devin`                                              |
-| Kimi Code    | `kimi` / `kimi-code`                                 |
-| Qoder CN CLI | `qodercn` / `qoderclicn`                             |
-| Antigravity CLI | `agy` or `antigravity`                              |
-
-## What you get
-
-- **Multiple windows** — an Agents panel in every iTerm2 window.
-- **Live status** — `running` (working), `done` (just finished), or `idle`.
-- **Repo grouping** — worktrees share their main repo's section. Create named, colored groups inside it.
-- **Click to jump** — focus a session's terminal pane.
-- **Search** — find sessions by name, repo, group, branch, or agent.
-
-Everything stays on your Mac. The monitor reads local processes, git
-repositories, and the visible text of your iTerm2 sessions; it serves the panel
-only on `127.0.0.1` and sends nothing over the network.
-
-## Requirements
-
-- **macOS with [iTerm2](https://iterm2.com/)**, open while the monitor runs.
-- iTerm2's **Python API** and **Shell Integration** enabled
-  ([steps below](#set-up-iterm2)).
-- **Git** for repo information and manual cloning. If `git --version` fails,
-  run `xcode-select --install`, finish Apple's Command Line Tools installation,
-  then retry.
-- Python ≥ 3.10. The quick installer sets up Python and
-  **[uv](https://docs.astral.sh/uv/getting-started/installation/)** for you.
-- At least one supported agent CLI, installed and signed in separately.
-  iterm-agents monitors your existing CLIs; it does not install or launch them.
+![Four terminal panes in iTerm2 with the Agents panel showing sessions grouped by repository on the right](docs/iterm-window.png)
 
 ## Quick start
 
-Set up iTerm2, run the installer, and reopen iTerm2 to get started.
+You'll need macOS, [iTerm2](https://iterm2.com/), and Git. Install and sign in
+to at least one supported CLI before you start.
 
-### Set up iTerm2
+**Supported CLIs** · Claude Code, Codex, Cursor Agent, Devin CLI, Kimi Code,
+Qoder CN CLI, and Antigravity CLI
 
-Open iTerm2. If you have not installed it yet, download it from
-[iterm2.com](https://iterm2.com/) and move it into **Applications**.
+### 1. Set up iTerm2
 
-1. **Enable the Python API** — press `Cmd+,`, open **General → Magic**, and
-   tick **Enable Python API**. Restart iTerm2 if it asks.
-2. **Enable Shell Integration** — choose **iTerm2 → Install Shell
-   Integration**, follow the prompts, and open a new tab with `Cmd+T`. It
-   lets the panel show repo and branch information. See
-   [iTerm2's Shell Integration guide](https://iterm2.com/documentation-shell-integration.html).
+- Press `Cmd+,` and enable **General → Magic → Enable Python API**.
+- Choose **iTerm2 → Install Shell Integration** and follow the prompts.
+  Open a new tab with `Cmd+T` so the panel can show repositories and branches.
 
-### Install
+### 2. Run the installer
 
-Paste this command into an iTerm2 tab:
+Paste this command into the new tab.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/faithk7/iterm-agents/main/install.sh | bash
 ```
 
-The [installer](install.sh) sets up uv, Python, dependencies, and automatic
-startup with iTerm2. It installs under
-`~/.local/share/iterm-agents` and requires no Homebrew or `sudo`.
+The [installer](install.sh) sets up uv, Python, and dependencies. It installs
+the monitor in `~/.local/share/iterm-agents` and enables automatic startup with iTerm2.
+You can run it without Homebrew or `sudo`.
 
-### Start using it
+### 3. Find your first session
 
-1. When installation finishes, press `Cmd+Q` to quit iTerm2, then reopen it.
-2. The **Agents** panel should appear on the right. If it is hidden, choose
-   **View → Show Toolbelt**.
-3. In a terminal, enter your project and run an installed agent such as
-   `claude` or `codex`. Its session status appears in the panel; click to jump
-   to its pane.
+Quit iTerm2 with `Cmd+Q` and reopen it. Look for **Agents** on the right of
+each window. If it's hidden, choose **View → Show Toolbelt**.
 
-## Installation options
+Open a project, start a CLI such as `codex` or `claude`, and send a prompt.
+Watch the session change from **running** to **done**. Click the card to
+focus its pane and clear the completion mark.
 
-### Manual startup and updates
+## Using the panel
 
-To start the installed monitor manually:
+| Status | What it means |
+| --- | --- |
+| `running` | The agent is working on a turn. |
+| `done` | The turn ended. Check the output in the pane to see whether the task succeeded. |
+| `idle` | The monitor sees no active turn. |
+
+Right-click a card and choose **Label…** to give it a name, or **Mark as read**
+to clear a completion mark without switching panes.
+
+### Find a session
+
+Press `Cmd+Shift+M` to open the panel in the current window and focus search.
+Type a session name, repository, branch, path, group, or agent.
+
+| Shortcut | Action |
+| --- | --- |
+| `↑` / `↓` | Move through matching sessions |
+| `Enter` | Jump to the selected pane |
+| `Shift+F10` | Open the menu for the selected session or group |
+| `Cmd`, `Ctrl`, or `Shift` + click | Select multiple cards for a group action |
+| `Esc` | Close a menu or clear the selection and return to search |
+
+### Organize sessions by repository
+
+Git worktrees appear under their main repository. To group related sessions,
+right-click a card and choose **Add to group… → New group…**. Give the group
+a name, then drag other cards from the same repository onto the center of
+its header.
+
+- Drag a card or group header to **change the order** in the sidebar. You
+  can also use **Move up** and **Move down** in the right-click menu.
+- To **move the terminal pane** into another session's tab, hold `Option`
+  and drag the card onto that session in a group, or choose **Move to grouped tab…**.
+- Right-click a selected card to **manage several sessions** together. You
+  can group cards from the same repository, remove them from groups, or close them.
+- Click a group name to **collapse the group**. Right-click to rename it,
+  change its color, or choose **Ungroup sessions…** to keep the panes open.
+  **Close group…** closes the terminal sessions after confirmation.
+
+The monitor saves groups and their order for live sessions across restarts.
+Labels last until the session closes or the monitor restarts.
+
+## Save and restore layouts
+
+### Save a window
+
+**Save Layout** captures the current window's tabs, split panes, working
+directories, and groups. Give the layout a name if you'd like, then choose
+what to reopen.
+
+| Save option | What reopens |
+| --- | --- |
+| **Save layout only** | Shells in the saved directories |
+| **Choose conversations** | Shells and the Codex, Claude Code, or Devin conversations you select |
+
+If you choose to save conversations, check the ones you want, paste any missing
+resume commands, and click **Save Layout**.
+
+### Restore a layout, group, or pane
+
+1. Click **Resume** and pick a layout by name or date.
+2. Leave all panes selected to restore the whole window. For a single group,
+   clear **Select all**, then check the group. Expand it to choose individual panes.
+3. Clear **Resume available conversations** if you only want shells. Click
+   **Resume selected** to continue conversations or **Restore selected** to open shells.
+
+The selection opens in new tabs in the current window. Existing tabs stay
+open. The monitor skips empty tabs and resizes the remaining panes to fit.
+
+## Troubleshooting
+
+| Symptom | What to try |
+| --- | --- |
+| Git is missing during installation | Run `xcode-select --install`, finish setup, then rerun the installer. |
+| Panel is missing | Press `Cmd+Shift+M`. Check the Python API setting and try [manual startup](#manual-startup). |
+| Panel is blank or frozen | Right-click **inside a terminal pane** and choose **Reload Agents Panel**. |
+| **Updates paused** | The panel shows the last known status while it reconnects. Reload the panel if it stays paused. |
+| Repository or branch is missing | Install [Shell Integration](https://iterm2.com/documentation-shell-integration.html), open a new tab, and enter a Git repository. |
+| Agent or status looks wrong | Check [supported processes and detection](#how-detection-works). |
+| `already running` | A monitor is active. Open its panel with `Cmd+Shift+M`. |
+
+<details>
+<summary>Reload the panel from a terminal</summary>
+
+With the monitor running, use the installed command below. From a source
+checkout, use `uv run iterm-agents --reload-panel`.
+
+```bash
+"$HOME/.local/share/iterm-agents/venv/bin/iterm-agents" --reload-panel
+```
+
+The monitor checks for stalls in the active, visible panel and can rebuild
+it automatically after a minute. Reloading keeps sessions, groups, labels,
+and completion marks. Each window recovers its last synced search and
+collapsed sections. Those preferences expire when the window closes or the
+monitor restarts.
+
+</details>
+
+## How detection works
+
+The monitor reads local processes, Git metadata, and visible terminal text
+on your Mac. It serves the panel only on `127.0.0.1`. It detects agents in
+local iTerm2 sessions. Remote CLIs over SSH and desktop apps are unsupported.
+
+The monitor uses child processes, system activity, and English screen hints
+to infer when a turn ends. CLI updates can change those hints.
+
+<details>
+<summary>Supported processes and detection details</summary>
+
+| Agent | Detected process |
+| --- | --- |
+| Claude Code | `claude`, a native `claude/versions/<version>` binary, or Node running `@anthropic-ai/claude-code/cli.js` |
+| Codex | `codex` |
+| Cursor Agent | `cursor-agent`, or `node` / `agent` running Cursor Agent's `index.js` |
+| Devin CLI | `devin` |
+| Kimi Code | `kimi` or `kimi-code` |
+| Qoder CN CLI | `qodercn` or `qoderclicn` |
+| Antigravity CLI | `agy` or `antigravity` |
+
+For Claude Code, the monitor looks for a `caffeinate` child process. After
+that process exits, a spinner and elapsed timer can keep a known turn marked
+as running. A turn that never starts `caffeinate` can go undetected.
+
+See [process detection](src/iterm_agents/detector.py), [screen signals](src/iterm_agents/screen_signals.py),
+and [monitor diagnostics](docs/architecture.md#measuring-changes).
+
+</details>
+
+### Local data
+
+The monitor saves layouts and sidebar settings in `~/Library/Application Support/iterm-agents/`.
+
+- `layout.json` holds the 30 most recent manual saves, including any conversation references you chose to save.
+- `sidebar.json` holds custom groups, membership, and card order for live sessions.
+
+## Updates, startup, and uninstall
+
+To update, rerun the [installer](#2-run-the-installer), then quit and reopen
+iTerm2. AutoLaunch uses the installed executable's absolute path.
+
+### Manual startup
 
 ```bash
 "$HOME/.local/share/iterm-agents/venv/bin/iterm-agents"
 ```
 
-Rerun the installer command to update, then restart the monitor to load the
-new version. Keep its installation folder in place for AutoLaunch to work.
+Keep this tab open while the monitor runs. Press `Ctrl+C` to stop it.
+The monitor selects a free port automatically. Append `--port 50123` to
+choose a fixed port.
 
-If you already have a checkout, you can install your local version with:
+<details>
+<summary>Disable automatic startup or uninstall</summary>
 
-```bash
-bash install.sh --source .
-```
-
-Use `--no-autolaunch` for manual startup only. If an existing wrapper differs,
-the installer will stop rather than overwrite it; use `--force-autolaunch`
-when you intend to replace it. For example:
-
-```bash
-bash install.sh --source . --no-autolaunch
-bash install.sh --source . --force-autolaunch
-```
-
-Run `bash install.sh --help` for all options, including a custom install folder.
-
-### Manual setup with uv
-
-Finish [Set up iTerm2](#set-up-iterm2) first. Keep the checkout in a location
-you plan to keep if you want automatic startup later. Run the terminal commands
-below inside iTerm2.
-
-1. **Install uv** if you do not already have it. With Homebrew:
-
-   ```bash
-   brew install uv
-   ```
-
-   Without Homebrew, follow the
-   [uv installation guide](https://docs.astral.sh/uv/getting-started/installation/).
-
-2. **Clone, install, and start the monitor:**
-
-   ```bash
-   git clone https://github.com/faithk7/iterm-agents.git
-   cd iterm-agents
-   uv sync
-   uv run iterm-agents
-   ```
-
-   Keep this command running in its tab or pane. Press `Ctrl+C` there to stop
-   the monitor. To start it again, run `uv run iterm-agents` from the checkout.
-
-The **Agents** panel opens in each window's toolbelt. If it is hidden, use
-**View → Show Toolbelt**.
-
-## Check that it works
-
-1. If you started the monitor in a terminal, it should print something like:
-
-   ```text
-   iterm-agents: running (http://127.0.0.1:50123/)
-   iterm-agents: Ctrl+C to stop
-   ```
-
-   The port is chosen automatically and may differ from this example. With
-   automatic startup there is no terminal to watch: the **Agents** panel
-   appearing is the check, and `pgrep -fl iterm-agents` lists the running
-   monitor.
-
-2. Press `Cmd+T` to open another tab, change into a git repository, and launch
-   a supported CLI you already use, such as `claude` or `codex`.
-
-3. Find that session in **Agents**. You should see its agent badge and, with
-   Shell Integration active, its repo/branch information.
-
-4. Submit a prompt and watch the status change to **running**, then **done**
-   when the monitor observes the turn ending. Click its row to focus that pane
-   and clear the done mark. Detection depends on the signals described below.
-
-## Automatic startup
-
-The macOS installer sets up AutoLaunch by default. The commands below are for
-manual installations; installer users can replace `uv run iterm-agents` with
-`"$HOME/.local/share/iterm-agents/venv/bin/iterm-agents"`.
-
-After checking that manual startup works, press `Ctrl+C` in the monitor's
-terminal, then install the AutoLaunch wrapper from the checkout:
-
-```bash
-uv run iterm-agents --install-autolaunch
-```
-
-Then quit and reopen iTerm2. You can now use the panel without keeping a
-dedicated monitor tab open.
-
-The wrapper is written to
-`~/Library/Application Support/iTerm2/Scripts/AutoLaunch/iterm-agents.py`,
-separate from it2ag's autolaunch script. Only one monitor instance runs at a
-time; starting another prints `iterm-agents: already running` and exits.
-
-Manual uv installations record the checkout's absolute path; keep the checkout
-and `.venv` in place. The installer records the installed executable's absolute
-path; keep its installation folder in place. If you move a manual checkout,
-recreate its virtual environment at the new location and reinstall the wrapper with:
-
-```bash
-uv run iterm-agents --install-autolaunch --force
-```
-
-Use `--force` only when you intend to replace the existing wrapper. The same
-command updates an older wrapper to use the current installation.
-
-### Disable automatic startup
-
-Remove this project's wrapper:
+To disable automatic startup, remove the wrapper and restart iTerm2.
 
 ```bash
 rm "$HOME/Library/Application Support/iTerm2/Scripts/AutoLaunch/iterm-agents.py"
 ```
 
-Removing it prevents future automatic launches; it does not stop an already
-running monitor. Quit and reopen iTerm2 after removing it. You can still start
-the monitor manually with the command under
-[Installation options](#installation-options).
-
-## Uninstall
-
-Remove the AutoLaunch wrapper as shown above, stop the monitor, then delete the
-installation:
+To uninstall the default installation, also stop the monitor and remove
+its installation folder. If you used `--install-dir`, substitute that path.
 
 ```bash
-pkill -f 'bin/iterm-agents'
+pkill -f 'bin/iterm-agents$'
 rm -rf "$HOME/.local/share/iterm-agents"
 ```
 
-Use your own folder if you installed with `--install-dir`; for a manual setup,
-delete the checkout instead. uv may also keep a downloaded Python and a cache
-under `~/.local/share/uv` and `~/.cache/uv`; remove those only if nothing else
-uses uv.
+These steps preserve your [local data](#local-data).
 
-## Usage
-
-- **done** means the current turn ended, not that the task succeeded. Clicking
-  the session clears its done mark.
-- Right-click a session to add a label or mark it read. Labels disappear when
-  the session or monitor exits.
-- Drag a session card or group header to reorder it within its repo or group.
-  You can also right-click it and choose **Move up** or **Move down**.
-- Choose **Add to group…** from a session's menu or drop its card onto a group's
-  center to join it. Drop a loose card near the top or bottom of a group header
-  to place it beside the group. Drop a grouped card onto the repo header to
-  ungroup it.
-- A new group starts at its session card's position. Click its name to collapse
-  it. Right-click the group header to rename, recolor, or ungroup it.
-- **Close group…** closes the group's terminal sessions after you confirm.
-  Choose **Ungroup sessions** to dissolve the group and keep the sessions open.
-- `Cmd`-, `Ctrl`-, or `Shift`-click cards to select several, and `Esc`
-  to clear. Right-click a selected card to add the selection to a group (same repo only),
-  remove it from groups, or close it after you confirm.
-- Groups and custom order are shared by open panels while the monitor runs.
-  A group disappears when its last member leaves.
-- `Cmd+Shift+M` opens the toolbelt in the current window and focuses search.
-
-With the panel focused, use `↑` / `↓` to select a session and `Enter` to jump
-to its pane. `Shift+F10` opens the action menu for the selected session or
-focused group header. `Escape` closes a menu or returns to search.
-
-### Save and resume custom groups
-
-**Save Layout** records the current window’s tabs, splits, folders and custom
-groups. Give the save an optional name. Choose **Save layout only** to reopen
-shells, or **Choose conversations** to include resume commands for specific
-Codex, Claude or Devin sessions. The latest 30 manual saves stay on this Mac
-in `~/Library/Application Support/iterm-agents/layout.json`.
-
-Open **Resume**, pick a saved layout by name or date, and use **Select all**
-to clear the initial selection. Check the groups you want, or expand a group
-and pick individual panes. Clear **Resume available conversations** to open
-only shells. Confirm to open the selection in new tabs in the current window.
-Existing tabs stay open. Empty tabs are skipped and the remaining panes share
-the space.
-
-## Troubleshooting
-
-If the Agents sidebar is blank or frozen, right-click in a terminal pane and
-choose **Reload Agents Panel**. You can also rebuild the panels from the shell.
-
-```bash
-uv run iterm-agents --reload-panel
-```
-
-For installer users, use
-`"$HOME/.local/share/iterm-agents/venv/bin/iterm-agents" --reload-panel`.
-The monitor keeps groups, labels, and completion marks. It also restores the last
-search and collapsed sections it received from each window. These view preferences
-stay in memory until the window closes or the monitor restarts.
-The monitor must have started with this version
-for the recovery command to discover its address.
-
-Requests have an eight-second deadline and failed refreshes retry with backoff.
-The panel keeps its last good cards and shows **Updates paused** when data is
-stale. Every 15 seconds the monitor checks for JavaScript responses and WebKit
-animation frames. If either stalls for over a minute in the active, visible
-panel, the monitor confirms the stall before rebuilding. A five-minute cooldown,
-hidden panels, active searches or edits, and sleep/wake grace periods limit
-automatic recovery. WebKit can still report frames while the panel looks blank.
-Local `/api/diagnostics` reports scan freshness, monitor state, and panel
-responsiveness without terminal text.
-
-| Symptom | What to check |
-| --- | --- |
-| Panel missing or failing to load | Press `Cmd+Shift+M`; if it still fails, check the [Python API settings](#set-up-iterm2) and try [manual startup](#manual-startup-and-updates). |
-| Repo or branch missing | Enable Shell Integration, open a new tab, and enter a git repository. |
-| Agent not detected | Run a supported CLI in a local iTerm2 pane. Remote agents over SSH and desktop apps are not supported. |
-| Incorrect status | Detection uses processes and English screen hints, which can change between CLI versions. See [How detection works](#how-detection-works). |
-| `already running` | The monitor is already active; use its existing panel. |
-| Automatic startup fails | Check that the installation folder still exists, try manual startup, then reinstall the wrapper using [Automatic startup](#automatic-startup). |
-
-To inspect the available commands or report your version:
-
-```bash
-uv run iterm-agents --help
-uv run iterm-agents --version
-```
-
-The local server selects an available port by default. If you need a fixed
-port, use `uv run iterm-agents --port 50123`; choose an unused port.
-
-## How detection works
-
-Local CLI processes identify agent sessions. Child processes, system activity
-signals, and terminal screen hints indicate whether a turn is running. A
-transition from running to idle produces a **done** mark.
-
-Claude uses its `caffeinate` child as running evidence. When a known running
-turn loses that signal, the live spinner and elapsed timer above its input box
-can keep it running. Settled idle sessions need no screen polling; turns that
-never spawn `caffeinate` are not detected by this fallback. Failed screen reads
-keep the previous state rather than marking a turn done.
-
-Screen hints currently match English text only and may change between CLI
-versions. Remote agents over SSH and desktop apps are not supported. See
-[process detection](src/iterm_agents/detector.py) and
-[screen signals](src/iterm_agents/screen_signals.py) for implementation details.
+</details>
 
 ## Development
 
+After configuring iTerm2, install [uv](https://docs.astral.sh/uv/getting-started/installation/)
+and run the following in an iTerm2 tab.
+
 ```bash
-uv run pytest            # tests
-uv run ruff check src/   # lint
-uv run mypy src/         # typecheck (src/ only; tests use fakes)
+git clone https://github.com/faithk7/iterm-agents.git
+cd iterm-agents
+uv sync
+uv run iterm-agents
 ```
 
-`uv sync` installs the project editable, so code in `src/` is picked up after
-restarting the monitor.
+Restart the monitor after editing `src/`. Only one instance can run at a time.
 
-See [Python architecture](docs/architecture.md) for module responsibilities,
-the observation-to-display flow, and cache/focus state rules.
+<details>
+<summary>Install from a checkout and configure AutoLaunch</summary>
 
-## Acknowledgements
+- `bash install.sh --source .` installs a copy from the checkout. Run it again
+  after edits. Use `--no-autolaunch` to skip wrapper setup or `--force-autolaunch`
+  to replace an existing wrapper. See `bash install.sh --help` for all options.
+- `uv run iterm-agents --install-autolaunch` points AutoLaunch at the checkout.
+  Keep the checkout and `.venv` in place. After moving the checkout, recreate
+  the environment and run `uv run iterm-agents --install-autolaunch --force`.
 
-[it2ag](https://github.com/mkusaka/it2ag) by
-[@mkusaka](https://github.com/mkusaka) — the project this is derived from.
-Its process scan, toolbelt panel, session list, git and worktree grouping,
-click-to-focus, and the Claude Code and Codex activity signals are reused
-here; the Cursor Agent, Devin, Kimi Code, and Qoder CN detection is new. See
-[NOTICE](NOTICE).
+</details>
 
-## License
+### Run checks
 
-GPL-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+```bash
+uv run pytest -q
+uv run ruff check src/
+uv run mypy src/
+```
+
+See the [architecture guide](docs/architecture.md) for module responsibilities,
+data flow, and performance checks.
+
+---
+
+Derived from [it2ag](https://github.com/mkusaka/it2ag) by [@mkusaka](https://github.com/mkusaka).
+[GPL-2.0](LICENSE) · [Attribution](NOTICE)
