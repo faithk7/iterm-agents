@@ -1503,11 +1503,13 @@ async def test_scan_timeout_preserves_snapshot_and_allows_next_scan(monkeypatch)
     server._SCAN_TIMEOUT = 0.01
     server._scan_cache = (1.0, [{"id": "previous"}])
 
-    async def hanging_scan():
+    async def hanging_scan(connection):
         await asyncio.Event().wait()
 
-    monkeypatch.setattr(server, "_scan_sessions", hanging_scan)
+    monkeypatch.setattr("iterm_agents.server.iterm2.app.async_get_app", hanging_scan)
     response = await asyncio.wait_for(server._handle_sessions(None), 0.2)
+    assert server._counts["scan_failures_layout"] == 1
+    assert server._scan_stage is None
     assert json.loads(response.text)[0]["id"] == "previous"
     assert response.headers["X-Agents-Stale"] == "1"
     assert not server._scan_lock.locked()

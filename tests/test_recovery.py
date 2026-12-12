@@ -70,12 +70,14 @@ def stalled_panel(server, *, visible=True, busy=False):
     return client
 
 
-@pytest.mark.parametrize("stall", ["javascript", "frames"])
+@pytest.mark.parametrize("stall", ["javascript", "frames", "layout"])
 async def test_watchdog_rebuilds_confirmed_stalled_owner_with_cooldown(monkeypatch, stall):
     server = AgentMonitorServer(connection=None)
     client = stalled_panel(server)
     if stall == "frames":
         server._panel_health[client].update(seen=999.0, frame_wait_ms=75000)
+    if stall == "layout":
+        server._panel_health[client].update(seen=999.0, blank_since=920.0)
     server._current_window_id = AsyncMock(return_value="w1")
     monkeypatch.setattr(
         "iterm_agents.server.iterm2.mainmenu.MainMenu.async_get_menu_item_state",
@@ -125,6 +127,7 @@ async def test_health_acknowledgement_tracks_js_without_terminal_content():
         socket = await http.ws_connect(site.make_url("/api/ws"))
         await socket.send_json({
             "event": "panel-health", "visible": True, "data_age_ms": 42, "frame_wait_ms": 17,
+            "layout_ok": False,
         })
         # Same WebSocket response after processing the preceding ack establishes ordering.
         await socket.ping()
@@ -138,10 +141,86 @@ async def test_health_acknowledgement_tracks_js_without_terminal_content():
         assert data["panels"][0]["visible"] is True
         assert data["panels"][0]["data_age_ms"] == 42
         assert data["panels"][0]["frame_wait_ms"] == 17
+        assert data["panels"][0]["layout_ok"] is False
         assert set(data["panels"][0]) == {
-            "visible", "data_age_ms", "js_age_seconds", "frame_wait_ms",
+            "visible", "data_age_ms", "js_age_seconds", "frame_wait_ms", "layout_ok",
         }
         await socket.close()
+
+
+@pytest.mark.parametrize("case", ["lost", "reconnected", "polling", "hidden", "busy", "foreign"])
+async def test_watchdog_after_panel_socket_vanishes(monkeypatch, case):
+    server = AgentMonitorServer(connection=None)
+    server._window_ids = {"w1"}
+    server._current_window_id = AsyncMock(return_value="w1")
+    monkeypatch.setattr(
+        "iterm_agents.server.iterm2.mainmenu.MainMenu.async_get_menu_item_state",
+        AsyncMock(return_value=SimpleNamespace(enabled=True, checked=True)),
+    )
+    register = AsyncMock()
+    monkeypatch.setattr("iterm_agents.server.register_panel", register)
+    app = web.Application()
+    app.router.add_get("/api/ws", server._handle_ws)
+    async with TestServer(app) as site, ClientSession() as http:
+        server.port = site.port
+        origin = "https://example.org" if case == "foreign" else server.url.rstrip("/")
+        url = site.make_url("/api/ws?window=w1")
+        async with http.ws_connect(url, origin=origin) as panel:
+            await panel.send_json({
+                "event": "panel-health", "visible": case != "hidden", "busy": case == "busy",
+            })
+        for _ in range(20):
+            if not server._panel_health:
+                break
+            await asyncio.sleep(0)
+        assert not server._panel_health
+        if case in {"hidden", "busy", "foreign"}:
+            assert not server._disconnected_panels
+            return
+        lost = server._disconnected_panels["w1"]
+        await server._check_panel_health(lost + 45, lost + 30)
+        assert server._panel_recovery_candidate is None
+        await server._check_panel_health(lost + 75, lost + 60)
+        register.assert_not_awaited()
+        if case == "reconnected":
+            async with http.ws_connect(url, origin=origin):
+                await server._check_panel_health(lost + 90, lost + 75)
+                register.assert_not_awaited()
+        else:
+            monkeypatch.setattr(
+                "iterm_agents.server.time", SimpleNamespace(monotonic=lambda: lost + 85)
+            )
+            server._scan_cache = (lost + 85, [])
+            # A retained hidden view polling the same owner cannot mask a lost view.
+            query = {"window": "w1", "cached": "1", "hidden": "1" if case == "lost" else "0"}
+            await server._handle_sessions(SimpleNamespace(query=query))
+            await server._check_panel_health(lost + 90, lost + 75)
+            if case == "polling":
+                register.assert_not_awaited()
+            else:
+                register.assert_awaited_once_with(None, server.url, rebuild=True)
+                assert not server._disconnected_panels
+
+
+async def test_replacement_view_and_late_edit_block_global_recovery(monkeypatch):
+    server = AgentMonitorServer(connection=None)
+    old = stalled_panel(server)
+    replacement = stalled_panel(server)
+    server._panel_health[replacement]["seen"] = 999
+    assert not server._stalled_panels(1000)
+    server._panel_health[replacement]["visible"] = False
+    server._current_window_id = AsyncMock(return_value="w1")
+    register = AsyncMock()
+    monkeypatch.setattr("iterm_agents.server.register_panel", register)
+
+    async def menu(*args):
+        server._panel_health[old]["busy"] = True
+        return SimpleNamespace(enabled=True, checked=True)
+
+    server._panel_recovery_candidate = ("w1", 980)
+    monkeypatch.setattr("iterm_agents.server.iterm2.mainmenu.MainMenu.async_get_menu_item_state", menu)
+    await server._check_panel_health(1000, 985)
+    register.assert_not_awaited()
 
 
 async def test_timed_out_git_read_is_shared_instead_of_spawning_more_threads(monkeypatch):

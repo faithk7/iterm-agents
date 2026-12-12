@@ -45,6 +45,7 @@ function makePanel(savedName = '', probeRule = true) {
     toggle(name, value) { if (name === 'just-done') flash.done = value; },
   }, style: {setProperty() {}}, querySelector() {return {};}};
   const document = {
+    body: {style: {}},
     styleSheets: [{cssRules: [{selectorText: '#owner-probe::-webkit-scrollbar'},
       ...(probeRule ? [{selectorText: '#owner-probe::-webkit-scrollbar:window-inactive'}] : [])]}],
     hasFocus: () => hasFocus,
@@ -55,7 +56,7 @@ function makePanel(savedName = '', probeRule = true) {
     getElementById(id) {
       if (!elements.has(id)) elements.set(id, {
         value: '', innerHTML: '', focus() {}, select() {}, addEventListener() {},
-        style: {setProperty() {}}, offsetWidth: 50, dataset: {}, setAttribute() {},
+        style: {setProperty() {}}, offsetWidth: 50, offsetHeight: 30, dataset: {}, setAttribute() {},
         get clientWidth() { probeReads++; return ownerKey ? 49 : 48; },
       });
       return elements.get(id);
@@ -69,7 +70,8 @@ function makePanel(savedName = '', probeRule = true) {
     document, window: {
       name: savedName,
       location: {protocol: 'http:', host: 'panel'},
-      addEventListener(name, fn) {(windowEvents[name] ||= []).push(fn);}, innerHeight: 900,
+      addEventListener(name, fn) {(windowEvents[name] ||= []).push(fn);},
+      innerHeight: 900, innerWidth: 220,
     },
     AbortController, clearTimeout() {},
     setInterval() {}, setTimeout(fn, ms) {timeouts.push({fn, ms});},
@@ -136,6 +138,32 @@ async function settle() {for (let i = 0; i < 40; i++) await Promise.resolve();}
   panel.documentEvents.visibilitychange.forEach(fn => fn());
   socket.emit('health-check');
   assert.equal(socket.health.frame_wait_ms, 0, 'hidden time cannot trigger a rebuild');
+  assert.equal(socket.health.layout_ok, true);
+  const style = panel.context.document.body.style;
+  assert.equal(style.willChange, 'opacity', 'request a new layer on return');
+  panel.timeouts.find(t => t.ms === 100).fn();
+  assert.equal(style.willChange, '');
+  panel.context.document.getElementById('sessions').offsetHeight = 0;
+  socket.emit('health-check');
+  assert.equal(socket.health.layout_ok, false, 'JS can be alive with no card layout');
+  assert.equal(style.willChange, '', 'coalesce nearby repaint requests');
+  panel.advance(31000);
+  vm.runInContext('pointerDown = true', panel.context);
+  socket.emit('health-check');
+  assert.equal(style.willChange, '', 'leave a press alone');
+  vm.runInContext('pointerDown = false; pollSessions()', panel.context);
+  assert.equal(style.willChange, 'opacity', 'deferred repaint runs without another event');
+
+  const silent = makePanel('iterm-agents:window:w1');
+  await settle();
+  const halfOpen = silent.sources.at(-1);
+  halfOpen.readyState = 1;
+  silent.advance(61000);
+  vm.runInContext('pollSessions(); pollSessions()', silent.context);
+  assert.ok(halfOpen.closed, 'missing probes retire a socket that still claims to be open');
+  assert.equal(silent.timeouts.filter(t => t.ms === 3000).length, 1);
+  silent.timeouts.find(t => t.ms === 3000).fn();
+  assert.equal(silent.sources.length, 2);
 
   const a = makePanel();
   assert.ok(!a.requests.includes('/api/panel-window'), 'loading cannot guess the owner');

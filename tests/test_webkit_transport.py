@@ -592,6 +592,55 @@ function waitFor(condition, message) {
         await asyncio.gather(*server._detached_tasks, return_exceptions=True)
 
 
+async def test_panel_repaint_preserves_webkit_cards_and_selection(
+    webkit_probe: Path, tmp_path: Path,
+) -> None:
+    html = AGENT_MONITOR_HTML.replace("<script>", """<script>
+window.fetch = () => new Promise(() => {});
+window.WebSocket = class { close() {} };
+// The native probe runs detached from an NSWindow.
+Object.defineProperty(document, 'hidden', {value: false});
+""", 1).replace("</body>", r"""
+<script>
+allSessions = Array.from({length: 20}, (_, i) => ({
+  id: 's' + i, name: 'sample ' + i, agent_type: 'codex', agent_state: 'idle',
+}));
+const search = document.getElementById('search');
+search.value = 'sample';
+filterSessions(true);
+const first = document.querySelector('.agent');
+const healthy = panelHasLayout();
+sessionsPanel.style.display = 'none';
+const missing = !panelHasLayout();
+sessionsPanel.style.display = '';
+// Collapsing the entire list above resets WebKit's scroll range. Establish
+// the user's position with the full list laid out before the repaint.
+search.setSelectionRange(1, 3);
+window.scrollTo(0, 70);
+const topBefore = window.scrollY;
+connectionStatus('Paused');
+connectionStatus('');
+const painting = getComputedStyle(document.body).willChange === 'opacity';
+setTimeout(() => {
+  const ok = healthy && missing && painting && panelHasLayout() &&
+    !document.body.style.willChange && !document.body.style.opacity &&
+    first && first === document.querySelector('.agent') &&
+    search.selectionStart === 1 && search.selectionEnd === 3 &&
+    topBefore > 0 && window.scrollY === topBefore;
+  window.webkit.messageHandlers.result.postMessage('DONE ' + JSON.stringify({
+    ok, healthy, missing, painting, topBefore, topAfter: window.scrollY,
+  }));
+}, 200);
+</script></body>""")
+    page = tmp_path / "repaint.html"
+    page.write_text(html)
+    result = await asyncio.to_thread(
+        subprocess.run, [str(webkit_probe), page.as_uri(), "220"],
+        capture_output=True, text=True, timeout=15, check=True,
+    )
+    assert json.loads(result.stdout.removeprefix("DONE "))["ok"], result.stdout
+
+
 async def test_large_panel_updates(webkit_probe: Path, tmp_path: Path) -> None:
     """Time real layout work, but gate on DOM churn rather than machine speed."""
     html = AGENT_MONITOR_HTML.replace("<script>", """<script>

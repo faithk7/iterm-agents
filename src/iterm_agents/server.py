@@ -198,6 +198,7 @@ class AgentMonitorServer:
         self._detached_tasks: set[asyncio.Task[None]] = set()
         self._scan_error: str | None = None
         self._scan_started_at: float | None = None
+        self._scan_stage: str | None = None
         self._monitor_states: dict[str, str] = {}
         self._health_task: asyncio.Task[None] | None = None
         self._panel_health: weakref.WeakKeyDictionary[web.StreamResponse, dict[str, Any]] = (
@@ -206,6 +207,7 @@ class AgentMonitorServer:
         self._last_panel_recovery = -float("inf")
         self._panel_recoveries = 0
         self._panel_views: dict[str, dict[str, Any]] = {}
+        self._disconnected_panels: dict[str, float] = {}
         self._panel_recovery_candidate: tuple[str, float] | None = None
         self._runner: web.AppRunner | None = None
         self._git_tasks: dict[str, asyncio.Task[GitInfo | None]] = {}
@@ -667,6 +669,8 @@ class AgentMonitorServer:
         owner = request.query.get("window", "")
         self._sse_window_ids[response] = owner
         local_view = request.headers.get("Origin") == self.url.rstrip("/")
+        if local_view:
+            self._disconnected_panels.pop(owner, None)
         self._panel_health[response] = {
             "seen": time.monotonic(),
             "frame_wait_ms": 0,
@@ -704,10 +708,20 @@ class AgentMonitorServer:
                 elif data.get("event") == "panel-health":
                     age = data.get("data_age_ms")
                     wait = data.get("frame_wait_ms", 0)
+                    visible = data.get("visible") is True
+                    blank_since = self._panel_health[response].get("blank_since")
+                    if visible and data.get("layout_ok") is False:
+                        if blank_since is None:
+                            blank_since = time.monotonic()
+                    else:
+                        blank_since = None
+                    if local_view and visible:
+                        self._disconnected_panels.pop(owner, None)
                     self._panel_health[response] = {
                         "seen": time.monotonic(),
                         "frame_wait_ms": wait if isinstance(wait, int) and wait >= 0 else 0,
-                        "visible": data.get("visible") is True,
+                        "visible": visible,
+                        "blank_since": blank_since,
                         "busy": data.get("busy") is True,
                         "data_age_ms": age if isinstance(age, (int, float)) and age >= 0 else None,
                     }
@@ -715,7 +729,18 @@ class AgentMonitorServer:
             self._sse_clients.discard(response)
             self._sse_window_ids.pop(response, None)
             self._sse_focus_ids.pop(response, None)
-            self._panel_health.pop(response, None)
+            health = self._panel_health.pop(response, None)
+            # A terminated WebContent process cannot answer the next probe.
+            # Remember only confirmed, idle owners, never the dead socket.
+            if (
+                local_view
+                and owner in (self._window_ids or ())
+                and health
+                and health["visible"]
+                and not health["busy"]
+            ):
+                self._disconnected_panels[owner] = time.monotonic()
+                self._counts["visible_disconnects"] += 1
         return response
 
     async def _monitor_panel_health(self) -> None:
@@ -728,16 +753,7 @@ class AgentMonitorServer:
             previous_tick = now
             await self._broadcast_sse("health-check")
 
-    async def _check_panel_health(self, now: float, previous_tick: float) -> None:
-        # Sleep/wake or a suspended event loop must get a new grace period.
-        if now - previous_tick > self._HEALTH_INTERVAL * 3:
-            self._panel_recovery_candidate = None
-            for health in self._panel_health.values():
-                health["seen"] = now
-                health["frame_wait_ms"] = 0
-            return
-        if now - self._last_panel_recovery < self._RECOVERY_COOLDOWN:
-            return
+    def _stalled_panels(self, now: float) -> set[str]:
         panels = [
             (self._sse_window_ids.get(client, ""), health)
             for client, health in list(self._panel_health.items())
@@ -746,22 +762,51 @@ class AgentMonitorServer:
         # Registration can rebuild all panels. Never discard an active edit,
         # search, or a panel known to be hidden; only repair a confirmed owner.
         if any(health["busy"] for _, health in panels):
-            self._panel_recovery_candidate = None
-            return
+            return set()
         stalled = {
             owner
-            for owner, health in panels
-            if owner
-            and health["visible"]
-            and (
+            for owner, lost in self._disconnected_panels.items()
+            if now - lost > self._PANEL_TIMEOUT
+        }
+        healthy = set()
+        for owner, health in panels:
+            if not owner or not health["visible"]:
+                continue
+            blank = health.get("blank_since")
+            if (
                 now - health["seen"] > self._PANEL_TIMEOUT
                 or health["frame_wait_ms"] > self._PANEL_TIMEOUT * 1000
-            )
-        }
+                or (blank is not None and now - blank > self._PANEL_TIMEOUT)
+            ):
+                stalled.add(owner)
+            else:
+                healthy.add(owner)
+        # iTerm can retain the old view after replacing it.
+        return stalled - healthy
+
+    async def _check_panel_health(self, now: float, previous_tick: float) -> None:
+        # Sleep/wake or a suspended event loop must get a new grace period.
+        if now - previous_tick > self._HEALTH_INTERVAL * 3:
+            self._panel_recovery_candidate = None
+            for health in self._panel_health.values():
+                health["seen"] = now
+                health["frame_wait_ms"] = 0
+                health["blank_since"] = None
+            for owner in self._disconnected_panels:
+                self._disconnected_panels[owner] = now
+            return
+        if now - self._last_panel_recovery < self._RECOVERY_COOLDOWN:
+            return
+        stalled = self._stalled_panels(now)
         if not stalled:
             self._panel_recovery_candidate = None
             return
         owner = await asyncio.wait_for(self._current_window_id(), timeout=3)
+        # With no connected panels the scanner is idle. Prune closed owners
+        # using the latest window list from the focus check instead.
+        if self._window_ids is not None:
+            for closed in self._disconnected_panels.keys() - self._window_ids:
+                del self._disconnected_panels[closed]
         if owner not in stalled:
             self._panel_recovery_candidate = None
             return
@@ -772,6 +817,8 @@ class AgentMonitorServer:
             timeout=3,
         )
         if not state.enabled or not state.checked:
+            if state.enabled and not state.checked:
+                self._disconnected_panels.pop(owner, None)
             self._panel_recovery_candidate = None
             return
         # Give a newly foregrounded WebView a complete probe/ack round trip
@@ -783,9 +830,13 @@ class AgentMonitorServer:
         if now - candidate[1] < self._HEALTH_INTERVAL:
             return
         self._panel_recovery_candidate = None
+        # A reconnect, poll or edit may have arrived during the native RPCs.
+        if owner not in self._stalled_panels(now):
+            return
         # Reserve the cooldown before calling iTerm so failures cannot loop.
         self._last_panel_recovery = now
         await register_panel(self.connection, self.url, rebuild=True)
+        self._disconnected_panels.pop(owner, None)
         self._panel_recoveries += 1
         print("iterm-agents: rebuilt unresponsive Agents panels")
 
@@ -858,8 +909,10 @@ class AgentMonitorServer:
                     now - self._scan_started_at if self._scan_started_at is not None else None
                 ),
                 "scan_error": self._scan_error,
+                "scan_stage": self._scan_stage,
                 "monitors": dict(self._monitor_states),
                 "panel_recoveries": self._panel_recoveries,
+                "disconnected_panels": len(self._disconnected_panels),
                 "counts": dict(self._counts),
                 "scan_p95_ms": p95(self._scan_ms),
                 "activation_p95_ms": p95(self._activation_ms),
@@ -869,6 +922,7 @@ class AgentMonitorServer:
                         "js_age_seconds": now - health["seen"],
                         "frame_wait_ms": health["frame_wait_ms"],
                         "visible": health["visible"],
+                        "layout_ok": health.get("blank_since") is None,
                         "data_age_ms": health["data_age_ms"],
                     }
                     for client, health in list(self._panel_health.items())
@@ -908,6 +962,10 @@ class AgentMonitorServer:
         """Serve the last complete snapshot immediately, even during a blocked scan."""
         if request is not None:
             self._counts["session_requests"] += 1
+            owner = request.query.get("window", "")
+            if owner in self._disconnected_panels and request.query.get("hidden") != "1":
+                # HTTP polling still works during a socket outage.
+                self._disconnected_panels[owner] = time.monotonic()
         if request is not None and request.query.get("cached") == "1" and self._scan_cache[0]:
             self._refresh_sessions_in_background()
         else:
@@ -927,6 +985,8 @@ class AgentMonitorServer:
                 raw = await asyncio.wait_for(self._scan_sessions(), timeout=self._SCAN_TIMEOUT)
             except Exception as error:
                 self._counts["scan_failures"] += 1
+                if self._scan_stage:
+                    self._counts[f"scan_failures_{self._scan_stage}"] += 1
                 failure = type(error).__name__
                 if self._scan_error != failure:
                     print(f"iterm-agents: session scan unavailable ({failure})")
@@ -940,6 +1000,7 @@ class AgentMonitorServer:
             finally:
                 self._scan_ms.append((time.monotonic() - started) * 1000)
                 self._scan_started_at = None
+                self._scan_stage = None
             self._scan_error = None
             self._scan_cache = (time.monotonic(), raw)
             if previous_error or previous_windows != self._window_ids:
@@ -1040,6 +1101,7 @@ class AgentMonitorServer:
 
     async def _scan_sessions(self) -> list[SessionRow]:
         """Snapshot every session: variables, agent state, git, screen hints."""
+        self._scan_stage = "layout"
         focus_epoch = self._focus_epoch
         iterm2_app = await iterm2.app.async_get_app(self.connection)
         if iterm2_app is None:
@@ -1052,6 +1114,8 @@ class AgentMonitorServer:
         self._window_ids = window_ids
         for closed in self._panel_views.keys() - window_ids:
             del self._panel_views[closed]
+        for closed in self._disconnected_panels.keys() - window_ids:
+            del self._disconnected_panels[closed]
         self._toolbelt_ready_windows.intersection_update(window_ids)
         new_window_ids = window_ids - self._toolbelt_ready_windows
         if iterm2_app.current_terminal_window_id in new_window_ids:
@@ -1065,6 +1129,7 @@ class AgentMonitorServer:
         # shared iTerm connection between small batches. The id map then lets
         # focus clicks and focus-change updates skip a full app snapshot.
         all_sessions = list(self._sessions_by_id.values())
+        self._scan_stage = "variables"
         pids, paths = await asyncio.gather(
             asyncio.gather(*(self._scan_session_variable(s, "pid") for s in all_sessions)),
             asyncio.gather(*(self._scan_session_variable(s, "path") for s in all_sessions)),
@@ -1079,6 +1144,7 @@ class AgentMonitorServer:
         # Native process reads and fallback subprocesses are blocking, so
         # keep detection off the event loop to let focus requests proceed.
         session_pids = set(session_map.keys())
+        self._scan_stage = "processes"
         agents = await asyncio.to_thread(detect_agents, session_pids) if session_pids else []
         agent_by_session_pid: dict[int, AgentInfo] = {}
         for detected in agents:
@@ -1091,6 +1157,7 @@ class AgentMonitorServer:
 
         # Resolve each directory once before rows share its cached Git info.
         git_paths = set(session_paths.values()) - {""}
+        self._scan_stage = "git"
         git_by_path = dict(
             zip(
                 git_paths,
@@ -1098,6 +1165,7 @@ class AgentMonitorServer:
                 strict=True,
             )
         )
+        self._scan_stage = "screens"
         sessions_info = await asyncio.gather(
             *(
                 self._session_row(

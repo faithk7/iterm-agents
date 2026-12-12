@@ -394,6 +394,7 @@ AGENT_MONITOR_HTML = (
 
     function connectionStatus(message) {
       if (message === lastConnectionMessage) return;
+      if (!message && !document.hidden) requestRepaint();
       lastConnectionMessage = message;
       showStatus('connection-status', message);
     }
@@ -457,6 +458,7 @@ AGENT_MONITOR_HTML = (
       [...sheet.cssRules].some(rule => (rule.selectorText || '').includes(':window-inactive')));
     let ownerWasKey = false;
     let lastOwnerProbeAt = -Infinity;
+    let lastKeyAt = Date.now();
     function checkOwnerWindow() {
       if (document.hidden || !ownerProbeSupported || bindingWindow) return;
       // First binding stays fast; afterwards this only repairs ownership.
@@ -465,6 +467,10 @@ AGENT_MONITOR_HTML = (
       if (now - lastOwnerProbeAt < (panelWindowId ? 1000 : 250)) return;
       lastOwnerProbeAt = now;
       const isKey = ownerProbeSupported && ownerWindowIsKey();
+      if (isKey) {
+        if (now - lastKeyAt > 30000) requestRepaint();
+        lastKeyAt = now;
+      }
       // Unbound panels retry while key; bound ones recheck once per
       // activation so a wrong binding corrects itself.
       if (isKey && (!panelWindowId || !ownerWasKey)) bindPanelWindow(ownerWindowIsKey);
@@ -1269,7 +1275,8 @@ AGENT_MONITOR_HTML = (
       try {
         const url = panelUrl('/api/sessions');
         const {response: res, data: sessions} = await panelRequest(
-          url + (url.includes('?') ? '&' : '?') + 'cached=1', true);
+          url + (url.includes('?') ? '&' : '?') + 'cached=1' +
+          (document.hidden ? '&hidden=1' : ''), true);
         if (!Array.isArray(sessions)) throw new Error('Invalid session snapshot');
         // An unbound request may finish after the first-click handshake.
         if (requestedWindowId !== panelWindowId) return;
@@ -1626,9 +1633,42 @@ AGENT_MONITOR_HTML = (
       acknowledgeCard(sessionId);
     }
 
+    // A WebView may keep running JS with a stale backing layer. Ask WebKit
+    // to composite the existing DOM again without replacing cards or focus.
+    let lastRepaintAt = -Infinity;
+    let repaintPending = false;
+    function requestRepaint() {
+      if (Date.now() - lastRepaintAt < 30000) return;
+      repaintPending = true;
+      if (document.hidden || pointerDown || dragging || ctxMenu || labelEditorOpen) return;
+      repaintPending = false;
+      lastRepaintAt = Date.now();
+      document.body.style.willChange = 'opacity';
+      document.body.style.opacity = '0.995';
+      setTimeout(() => {
+        document.body.style.opacity = '';
+        document.body.style.willChange = '';
+      }, 100);
+    }
+
+    function panelHasLayout() {
+      // Even an empty list has a placeholder. Ignore collapsed native views.
+      if (document.hidden || !window.innerWidth || !window.innerHeight) return true;
+      const search = document.getElementById('search');
+      return !!(search?.offsetWidth && search.offsetHeight && sessionsPanel.offsetHeight);
+    }
+
     loadSessions();
+    let lastTickAt = Date.now();
     // Push carries changes. Keep the original cadence during socket outages.
     function pollSessions() {
+      const now = Date.now();
+      if (!document.hidden) {
+        if (repaintPending || now - lastTickAt > 15000) requestRepaint();
+        // A half-open socket may never fire close, even as HTTP polls succeed.
+        if (eventsSource && now - eventsSource.lastProbeAt > 60000) eventsSource.onerror();
+      }
+      lastTickAt = now;
       if (renderDeferred && !document.hidden) renderSessions(filteredSessions());
       const connected = eventsSource?.socket.readyState === 1 && !sessionFailures;
       const interval = connected ? (document.hidden ? 30000 : 10000)
@@ -1639,7 +1679,9 @@ AGENT_MONITOR_HTML = (
     let frameRequestedAt = null;
     document.addEventListener('visibilitychange', () => {
       frameRequestedAt = null;
+      if (eventsSource?.socket.readyState === 1) reportPanelHealth(eventsSource);
       if (document.hidden) return;
+      requestRepaint();
       if (!eventsSource) connectEvents();
       loadSessions(true);
     });
@@ -1650,6 +1692,7 @@ AGENT_MONITOR_HTML = (
     class PanelEvents {
       constructor(url) {
         this.url = url;
+        this.lastProbeAt = Date.now();
         this.listeners = new Map();
         this.closed = false;
         this.socket = new WebSocket(url);
@@ -1675,6 +1718,19 @@ AGENT_MONITOR_HTML = (
       }
     }
 
+    function reportPanelHealth(es) {
+      const layoutOk = panelHasLayout();
+      if (!layoutOk) requestRepaint();
+      es.socket.send(JSON.stringify({
+        event: 'panel-health', visible: !document.hidden, layout_ok: layoutOk,
+        frame_wait_ms: frameRequestedAt === null ? 0 :
+          Math.round(performance.now() - frameRequestedAt),
+        busy: !!(pointerDown || labelEditorOpen || ctxMenu || dragging ||
+          document.getElementById('search')?.value),
+        data_age_ms: lastSuccessfulPollAt ? Date.now() - lastSuccessfulPollAt : null,
+      }));
+    }
+
     function connectEvents() {
       clearTimeout(reconnectTimer);
       if (eventsSource) eventsSource.close();
@@ -1683,6 +1739,7 @@ AGENT_MONITOR_HTML = (
       eventsSource = es;
       es.addEventListener('open', () => {
         reconnectDelay = 3000;
+        reportPanelHealth(es);
         if (viewEdited) saveView();
         if (hasSessionSnapshot && !loadingSessions && !document.hidden) loadSessions(true);
       });
@@ -1725,18 +1782,12 @@ AGENT_MONITOR_HTML = (
       // WebKit can keep handling messages while frame callbacks are stalled.
       es.addEventListener('health-check', () => {
         if (eventsSource !== es) return;
-        const now = performance.now();
+        es.lastProbeAt = Date.now();
         if (!document.hidden && frameRequestedAt === null) {
-          frameRequestedAt = now;
+          frameRequestedAt = performance.now();
           requestAnimationFrame(() => { frameRequestedAt = null; });
         }
-        es.socket.send(JSON.stringify({
-          event: 'panel-health', visible: !document.hidden,
-          frame_wait_ms: frameRequestedAt === null ? 0 : Math.round(now - frameRequestedAt),
-          busy: !!(pointerDown || labelEditorOpen || ctxMenu || dragging ||
-            document.getElementById('search').value),
-          data_age_ms: lastSuccessfulPollAt ? Date.now() - lastSuccessfulPollAt : null,
-        }));
+        reportPanelHealth(es);
       });
       es.onerror = () => {
         if (eventsSource !== es) return;

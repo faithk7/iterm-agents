@@ -82,10 +82,16 @@ has two seconds to finish before the worker moves on to the newest click.
 Keyboard, focus, and panel-health monitors run under bounded retry backoff.
 The panel-health monitor exchanges application acknowledgements every 15
 seconds. Visible panels request one animation frame per probe and report how
-long a pending callback has waited. A missing acknowledgement or frame callback
-for over 60 seconds triggers a second check before rebuilding an active panel.
+long a pending callback has waited, and whether the search box and session list
+have a layout. After 60 seconds without a probe, a visible page reconnects its
+socket. A missing acknowledgement, stalled frame or missing layout for over 60
+seconds triggers a second check before rebuilding an active panel. If a visible,
+idle panel disappears entirely, the monitor remembers its window until it
+reconnects, closes or is repaired. Visible HTTP polls extend the grace period.
 The checks respect hidden Toolbelts, active edits, sleep/wake grace periods,
-and a five-minute recovery cooldown. Frame callbacks cannot confirm GPU output.
+and a five-minute recovery cooldown. Frame callbacks and layout cannot confirm
+GPU output. On resume or recovery the page briefly requests a new compositing
+layer, at most once per 30 seconds, keeping the existing cards intact.
 Tool registration is global, so a rebuild can replace every Agents view.
 
 `recovery.py` shares tool registration between the server, the terminal context
@@ -118,7 +124,9 @@ The monitor's local `/api/diagnostics` reports process-lifetime counters and
 Compare counter deltas over equal windows. With a healthy idle socket, scans
 continue while snapshot changes level off and visible panels make roughly
 one reconciliation request per ten seconds. A surge in Git timeouts, scan
-failures, connection failures, or recoveries warrants investigation.
+failures, connection failures, or recoveries warrants investigation. The
+`scan_stage` field and `scan_failures_*` counts distinguish layout, session
+variables, process detection, Git and screen reads without logging their data.
 
 Use these as investigation thresholds. Gate automated tests on work counts,
 ordering, bounded queues and recovery because hardware speed varies.
