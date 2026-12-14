@@ -13,6 +13,24 @@ from iterm_agents import recovery
 from iterm_agents.server import AgentMonitorServer
 
 
+async def test_restarted_monitor_keeps_existing_toolbelts_hidden(monkeypatch):
+    monkeypatch.setenv("ITERM_AGENTS_RECOVERY", "1")
+    server = AgentMonitorServer(connection=None)
+    register = AsyncMock()
+    monkeypatch.setattr(recovery.iterm2.tool, "async_register_web_view_tool", register)
+    monkeypatch.setattr("iterm_agents.server.register_reload_menu", AsyncMock())
+    app = SimpleNamespace(terminal_windows=[SimpleNamespace(window_id="hidden")])
+    monkeypatch.setattr("iterm_agents.server.iterm2.app.async_get_app", AsyncMock(return_value=app))
+    server._ensure_toolbelts_visible = AsyncMock()
+    try:
+        await server.start()
+        assert register.await_args.kwargs["reveal_if_already_registered"] is False
+        server._ensure_toolbelts_visible.assert_not_awaited()
+        assert server._toolbelt_ready_windows == {"hidden"}
+    finally:
+        await server.stop()
+
+
 async def test_reload_discovers_live_monitor_and_rebuilds_without_restart(tmp_path, monkeypatch):
     runtime = tmp_path / "runtime.json"
     monkeypatch.setattr(recovery, "runtime_path", lambda: runtime)

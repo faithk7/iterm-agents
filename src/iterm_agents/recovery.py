@@ -36,7 +36,11 @@ def write_runtime(url: str) -> None:
 
 
 async def register_panel(
-    connection: iterm2.connection.Connection, url: str, *, rebuild: bool = False
+    connection: iterm2.connection.Connection,
+    url: str,
+    *,
+    rebuild: bool = False,
+    reveal: bool = True,
 ) -> None:
     """A changed registration URL asks iTerm to replace the native tool view."""
     version = hashlib.sha256(AGENT_MONITOR_HTML.encode()).hexdigest()[:12]
@@ -48,7 +52,7 @@ async def register_panel(
             connection,
             display_name="Agents",
             identifier="dev.iterm-agents.monitor",
-            reveal_if_already_registered=True,
+            reveal_if_already_registered=reveal,
             url=panel_url,
         ),
         timeout=10,
@@ -77,8 +81,8 @@ async def register_reload_menu(connection: iterm2.connection.Connection, url: st
         print(f"iterm-agents: reload menu unavailable ({type(error).__name__})")
 
 
-async def reload_panel(connection: iterm2.connection.Connection) -> None:
-    """Find the live monitor and rebuild its views without restarting it."""
+async def live_monitor_url() -> str:
+    """Verify the local service before trusting a possibly stale discovery file."""
     try:
         state = json.loads(runtime_path().read_text())
         url = state["url"]
@@ -95,12 +99,18 @@ async def reload_panel(connection: iterm2.connection.Connection) -> None:
             raise ValueError("Invalid monitor address")
         async with (
             ClientSession(timeout=ClientTimeout(total=3)) as client,
-            client.get(url + "api/diagnostics") as response,
+            client.get(url + "api/diagnostics", allow_redirects=False) as response,
         ):
             response.raise_for_status()
             if (await response.json()).get("service") != "iterm-agents":
                 raise ValueError("Monitor address is no longer active")
     except Exception as error:
         raise RuntimeError("Monitor unavailable. Start iterm-agents first.") from error
+    return str(url)
+
+
+async def reload_panel(connection: iterm2.connection.Connection) -> None:
+    """Find the live monitor and rebuild its views without restarting it."""
+    url = await live_monitor_url()
     await register_panel(connection, url, rebuild=True)
     print("iterm-agents: Agents panels rebuilt")

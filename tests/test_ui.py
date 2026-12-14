@@ -713,6 +713,17 @@ assert.ok(element('count').textContent.includes('0 done'));
   context.fetch = () => Promise.reject(new Error('offline'));
   await vm.runInContext('loadSessions(true)', context);
   assert.ok(element('connection-status').textContent.includes('Updates paused'));
+  await vm.runInContext('loadSessions(true);', context);
+  await vm.runInContext('loadSessions(true);', context);
+  assert.ok(element('connection-status').textContent.includes('iterm-agents'));
+  let attempts = 0;
+  context.fetch = async () => { attempts++; throw new Error('offline'); };
+  await vm.runInContext("focusSession('one')", context);
+  assert.equal(attempts, 1);
+  assert.ok(element('group-status').textContent.includes('No reply'));
+  context.fetch = async () => ({ok: false, status: 503});
+  await vm.runInContext("focusSession('one')", context);
+  assert.ok(element('group-status').textContent.includes('HTTP 503'));
   assert.ok(element('sessions').innerHTML.includes('new label'));
   context.fetch = () => Promise.resolve({json: async () => snapshot});
   await vm.runInContext('loadSessions(true)', context);
@@ -883,19 +894,18 @@ assert.ok(element('count').textContent.includes('0 done'));
     assert.equal(element(id).textContent, message);
     assert.equal(element(id).hidden, false);
   }
-  assert.equal(notices.size, 3);
+  assert.equal(notices.size, 2);
   const deadlines = [...notices.keys()];
   vm.runInContext(paused, context);
   assert.deepEqual([...notices.keys()], deadlines, 'polls must not delay dismissal');
   for (const expire of notices.values()) expire();
-  for (const id of Object.keys(messages)) {
+  for (const id of ['group-status', 'layout-status']) {
     assert.equal(element(id).textContent, '');
     assert.equal(element(id).hidden, true);
   }
-  vm.runInContext(paused, context);
-  assert.equal(notices.size, 0, 'an unchanged warning stays hidden');
-  vm.runInContext("connectionStatus(''); " + paused, context);
-  assert.equal(element('connection-status').hidden, false, 'a new outage shows a warning');
+  assert.equal(element('connection-status').hidden, false, 'outages outlast action notices');
+  vm.runInContext("connectionStatus('')", context);
+  assert.equal(element('connection-status').hidden, true);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """,
         ],

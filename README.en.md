@@ -123,7 +123,7 @@ open. The monitor skips empty tabs and resizes the remaining panes to fit.
 | Git is missing during installation | Run `xcode-select --install`, finish setup, then rerun the installer. |
 | Panel is missing | Press `Cmd+Shift+M`. Check the Python API setting and try [manual startup](#manual-startup). |
 | Panel is blank or frozen | Right-click **inside a terminal pane** and choose **Reload Agents Panel**. |
-| **Updates paused** | The panel shows the last known status while it reconnects. Reload the panel if it stays paused. |
+| **Updates paused** | Cards show the last known status. If the monitor stops responding, try [manual startup](#manual-startup). If it reports `already running`, reload the panel. |
 | Repository or branch is missing | Install [Shell Integration](https://iterm2.com/documentation-shell-integration.html), open a new tab, and enter a Git repository. |
 | Agent or status looks wrong | Check [supported processes and detection](#how-detection-works). |
 | `already running` | A monitor is active. Open its panel with `Cmd+Shift+M`. |
@@ -187,7 +187,10 @@ The monitor saves layouts and sidebar settings in `~/Library/Application Support
 ## Updates, startup, and uninstall
 
 To update, rerun the [installer](#2-run-the-installer), then quit and reopen
-iTerm2. AutoLaunch uses the installed executable's absolute path.
+iTerm2. AutoLaunch uses the installed executable's absolute path. If the monitor
+exits unexpectedly while iTerm2 is open, AutoLaunch retries up to three times
+after delays of 1, 3 and 10 seconds. Restarting clears temporary labels and
+completion marks. Failed clicks are never replayed.
 
 ### Manual startup
 

@@ -362,7 +362,8 @@ AGENT_MONITOR_HTML = (
       const status = document.getElementById(id);
       status.hidden = !message;
       status.textContent = message;
-      if (message) statusTimers.set(id, setTimeout(() => showStatus(id, ''), STATUS_MS));
+      if (message && id !== 'connection-status')
+        statusTimers.set(id, setTimeout(() => showStatus(id, ''), STATUS_MS));
       else statusTimers.delete(id);
     }
 
@@ -1319,7 +1320,9 @@ AGENT_MONITOR_HTML = (
       } catch(e) {
         sessionFailures++;
         nextSessionRetryAt = Date.now() + Math.min(15000, 1000 * 2 ** (sessionFailures - 1));
-        connectionStatus('Updates paused. Reconnecting…');
+        connectionStatus(sessionFailures >= 3
+          ? 'Updates paused. Check that iterm-agents is running.'
+          : 'Updates paused. Reconnecting…');
         if (!hasSessionSnapshot) {
           document.getElementById('sessions').innerHTML =
             '<div class="no-results">Waiting for sessions…</div>';
@@ -1625,7 +1628,9 @@ AGENT_MONITOR_HTML = (
         await panelRequest('/api/focus?session=' + encodeURIComponent(sessionId) +
           '&window=' + encodeURIComponent(panelWindowId));
       } catch(e) {
-        showStatus('group-status', 'Could not send the focus request.');
+        showStatus('group-status', e.status
+          ? 'Focus request failed (HTTP ' + e.status + ').'
+          : 'No reply from iterm-agents. Check that the monitor is running.');
         return;
       }
       // Patch the card in place — the marker arrives via the event connection and the poll

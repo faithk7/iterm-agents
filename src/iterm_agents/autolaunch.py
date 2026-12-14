@@ -42,7 +42,7 @@ def _resolve_binary() -> str:
     raise SystemExit("iterm-agents not found. Install it or add it to PATH.")
 
 
-subprocess.Popen([_resolve_binary()])
+{launcher}([_resolve_binary()])
 """
 
 PROJECT_AUTO_LAUNCH_TEMPLATE = """#!/usr/bin/env python3
@@ -72,8 +72,32 @@ def _command() -> list[str]:
     )
 
 
-subprocess.Popen(_command(), cwd=PROJECT_ROOT)
+{launcher}(_command(), cwd=PROJECT_ROOT)
 """
+
+
+_SUPERVISOR = """import os
+import signal
+import time
+
+
+def supervise(*args, **kwargs):
+    env = os.environ.copy()
+    for delay in (0, 1, 3, 10):
+        if delay:
+            time.sleep(delay)
+            # Include ancestors when launched by iTerm2 itself.
+            check = ["/usr/bin/pgrep", "-ax", "-u", str(os.getuid()), "iTerm2"]
+            if subprocess.run(check, stdout=subprocess.DEVNULL).returncode:
+                break
+            env["ITERM_AGENTS_RECOVERY"] = "1"
+        code = subprocess.run(*args, **kwargs, env=env).returncode
+        if code in (0, -signal.SIGTERM, -signal.SIGINT):
+            break
+        print("iterm-agents: monitor exited with status", code, flush=True)
+
+
+supervise"""
 
 
 @dataclass(frozen=True)
@@ -108,7 +132,9 @@ def build_autolaunch_script(
         if resolved_project_root is None:
             raise ValueError("project_root is required when launch_mode='project'")
         return (
-            PROJECT_AUTO_LAUNCH_TEMPLATE.format(project_root=str(resolved_project_root)),
+            PROJECT_AUTO_LAUNCH_TEMPLATE.format(
+                project_root=str(resolved_project_root), launcher=_SUPERVISOR
+            ),
             "project",
         )
 
@@ -118,7 +144,7 @@ def build_autolaunch_script(
 def _build_binary_autolaunch_script() -> str:
     """Remember the installing environment, including venvs outside PATH."""
     binary_path = Path(sysconfig.get_path("scripts")) / "iterm-agents"
-    return BINARY_AUTO_LAUNCH_TEMPLATE.format(binary_path=str(binary_path))
+    return BINARY_AUTO_LAUNCH_TEMPLATE.format(binary_path=str(binary_path), launcher=_SUPERVISOR)
 
 
 def install_autolaunch(
@@ -142,7 +168,8 @@ def install_autolaunch(
         if existing == script:
             path.chmod(0o755)
             return AutoLaunchInstallResult(path=path, changed=False, mode=mode)
-        if not force:
+        # Only the exact previous wrapper for this installation is safe to upgrade.
+        if not force and existing != script.replace(_SUPERVISOR, "subprocess.Popen"):
             raise FileExistsError(
                 f"{path} already exists and differs from the iterm-agents-managed wrapper. "
                 "Re-run with --force to overwrite it."

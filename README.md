@@ -96,7 +96,7 @@ curl -fsSL https://raw.githubusercontent.com/faithk7/iterm-agents/main/install.s
 | 安装时提示找不到 Git | 运行 `xcode-select --install`，完成安装后重新运行安装脚本。 |
 | 找不到面板 | 按 `Cmd+Shift+M`，检查是否已启用 Python API，再尝试[手动启动](#手动启动)。 |
 | 面板空白或卡住 | 在**终端窗格内**右键点击，选择 **Reload Agents Panel**。 |
-| 显示 **Updates paused** | 面板正在重连，暂时显示上次获取的状态。如果一直没有恢复，重新加载面板。 |
+| 显示 **Updates paused** | 面板暂时显示上次获取的状态。如果监控程序持续无响应，请尝试[手动启动](#手动启动)。如提示 `already running`，请重新加载面板。 |
 | 看不到仓库或分支 | 安装 [Shell Integration](https://iterm2.com/documentation-shell-integration.html)，新开标签页并进入 Git 仓库。 |
 | 找不到智能体或状态有误 | 查看[支持的进程和检测方式](#检测原理)。 |
 | 提示 `already running` | 监控程序已启动，按 `Cmd+Shift+M` 打开面板。 |
@@ -148,7 +148,7 @@ curl -fsSL https://raw.githubusercontent.com/faithk7/iterm-agents/main/install.s
 
 ## 更新、启动与卸载
 
-更新时，重新运行[安装脚本](#2-运行安装脚本)，然后退出并重新打开 iTerm2。自动启动脚本会按安装时记录的绝对路径查找程序。
+更新时，重新运行[安装脚本](#2-运行安装脚本)，然后退出并重新打开 iTerm2。自动启动脚本会按安装时记录的绝对路径查找程序。iTerm2 运行期间，如果监控程序意外退出，自动启动脚本会依次等待 1、3、10 秒，最多重试三次。重启会清除临时标签和完成标记，不会重放失败的点击操作。
 
 ### 手动启动
 

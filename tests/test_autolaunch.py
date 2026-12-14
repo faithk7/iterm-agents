@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock, call
 
 import pytest
 
@@ -70,15 +70,15 @@ class TestBuildAutoLaunchScript:
         monkeypatch.setattr("iterm_agents.autolaunch._detect_project_root", lambda: None)
         monkeypatch.setattr("sysconfig.get_path", lambda name: str(scripts_dir))
         which = Mock(return_value=None)
-        popen = Mock()
+        run = Mock(return_value=Mock(returncode=0))
         monkeypatch.setattr("shutil.which", which)
-        monkeypatch.setattr("subprocess.Popen", popen)
+        monkeypatch.setattr("subprocess.run", run)
 
         script, mode = build_autolaunch_script()
         exec(compile(script, "iterm-agents.py", "exec"), {})
 
         assert mode == "binary"
-        popen.assert_called_once_with([str(binary)])
+        run.assert_called_once_with([str(binary)], env=ANY)
         which.assert_not_called()
 
     def test_binary_wrapper_falls_back_to_path(
@@ -86,13 +86,13 @@ class TestBuildAutoLaunchScript:
     ) -> None:
         monkeypatch.setattr("sysconfig.get_path", lambda name: str(tmp_path / "missing"))
         monkeypatch.setattr("shutil.which", lambda name: "/usr/local/bin/iterm-agents")
-        popen = Mock()
-        monkeypatch.setattr("subprocess.Popen", popen)
+        run = Mock(return_value=Mock(returncode=0))
+        monkeypatch.setattr("subprocess.run", run)
 
         script, _ = build_autolaunch_script(launch_mode="binary")
         exec(compile(script, "iterm-agents.py", "exec"), {})
 
-        popen.assert_called_once_with(["/usr/local/bin/iterm-agents"])
+        run.assert_called_once_with(["/usr/local/bin/iterm-agents"], env=ANY)
 
     def test_builds_project_wrapper(self, tmp_path: Path) -> None:
         script, mode = build_autolaunch_script(
@@ -103,3 +103,48 @@ class TestBuildAutoLaunchScript:
         assert mode == "project"
         assert str(tmp_path) in script
         assert ".venv/bin/iterm-agents" in script
+
+
+@pytest.mark.parametrize(
+    "exit_code, iterm_running, retries",
+    [
+        (0, True, 0),
+        (-15, True, 0),
+        (1, False, 0),
+        (1, True, 3),
+        (-9, True, 3),
+    ],
+)
+def test_wrapper_restarts_only_unexpected_exits(
+    tmp_path, monkeypatch, exit_code, iterm_running, retries
+):
+    binary = tmp_path / ".venv/bin/iterm-agents"
+    binary.parent.mkdir(parents=True)
+    binary.touch()
+    script, _ = build_autolaunch_script(launch_mode="project", project_root=tmp_path)
+    sleep = Mock()
+    monkeypatch.setattr("time.sleep", sleep)
+    monkeypatch.delenv("ITERM_AGENTS_RECOVERY", raising=False)
+    starts = []
+
+    def run(command, **kwargs):
+        if command[0] == "/usr/bin/pgrep":
+            return Mock(returncode=int(not iterm_running))
+        assert command == [str(binary)] and kwargs["cwd"] == tmp_path
+        starts.append(kwargs["env"].get("ITERM_AGENTS_RECOVERY"))
+        return Mock(returncode=exit_code)
+
+    monkeypatch.setattr("subprocess.run", run)
+    exec(compile(script, "iterm-agents.py", "exec"), {})
+    assert starts == [None] + ["1"] * retries
+    if retries:
+        assert sleep.call_args_list == [call(1), call(3), call(10)]
+
+
+def test_upgrade_only_matching_legacy_wrapper(tmp_path):
+    path = tmp_path / "iterm-agents.py"
+    script, _ = build_autolaunch_script(launch_mode="binary")
+    legacy = script.split("import signal")[0].removesuffix("import os\n")
+    path.write_text(legacy + "subprocess.Popen([_resolve_binary()])\n")
+    assert install_autolaunch(script_path=path, launch_mode="binary").changed
+    assert path.read_text() == script

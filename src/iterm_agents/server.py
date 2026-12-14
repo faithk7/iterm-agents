@@ -242,10 +242,17 @@ class AgentMonitorServer:
         await site.start()
         self.port = _resolve_bound_port(runner.addresses)
 
-        await register_panel(self.connection, self.url)
+        recovering = os.environ.get("ITERM_AGENTS_RECOVERY") == "1"
+        await register_panel(self.connection, self.url, reveal=not recovering)
         await register_reload_menu(self.connection, self.url)
 
-        self._toolbelt_ready_windows.update(await self._ensure_toolbelts_visible(None))
+        if recovering:
+            # A replacement monitor must leave manually hidden Toolbelts alone.
+            app_state = await iterm2.app.async_get_app(self.connection)
+            if app_state is not None:
+                self._toolbelt_ready_windows.update(w.window_id for w in app_state.terminal_windows)
+        else:
+            self._toolbelt_ready_windows.update(await self._ensure_toolbelts_visible(None))
         self._keystroke_task = asyncio.create_task(
             self._supervise_monitor("keyboard", self._monitor_keystroke)
         )

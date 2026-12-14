@@ -103,6 +103,13 @@ last received search and collapse state in memory per live window. Only a
 same-origin panel bound to that window receives it on reconnect. A restart
 clears this temporary view state. Unsynced edits can be lost.
 
+The managed AutoLaunch wrapper waits for the monitor process. An unexpected exit
+gets at most three restarts per launch, after 1, 3 and 10 seconds, while iTerm2
+is still running. A clean exit, SIGINT or SIGTERM stops the wrapper. A replacement
+registers the new URL without opening hidden Toolbelts or replaying clicks.
+Checkout restarts use the same wrapper through a one-shot launchd job so shell
+cleanup cannot terminate the monitor. No login item is installed.
+
 ## Measuring changes
 
 Run the following on the same Mac with similar load before and after a change.

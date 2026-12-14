@@ -44,9 +44,8 @@ After editing `src/iterm_agents/`, the Agents panel keeps running the old code u
 
 1. Run the tests: `uv run pytest -q`
 2. Reinstall from this checkout: `bash install.sh --source .` (installs to `~/.local/share/iterm-agents`; keeps the existing AutoLaunch wrapper)
-3. Restart the monitor:
-   ```
-   pkill -f 'bin/iterm-agents$'
-   nohup ~/.local/share/iterm-agents/venv/bin/iterm-agents >/tmp/iterm-agents.log 2>&1 &
-   ```
-   Check with `ps -axo pid,command | grep '[i]term-agents'`. The old process may run from the repo's `.venv` instead of the installed copy; the `pkill` pattern covers both.
+3. Restart the monitor with `~/.local/share/iterm-agents/venv/bin/python restart.py`.
+   This stops both checkout and installed copies, launches the managed wrapper
+   under a one-shot macOS job, and checks the new monitor's diagnostics.
+   A background process started with `nohup` can die when the command session ends.
+   Verify with `ps -axo pid,command | grep '[i]term-agents'` in a separate command.
