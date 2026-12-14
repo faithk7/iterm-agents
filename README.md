@@ -37,6 +37,8 @@ curl -fsSL https://raw.githubusercontent.com/faithk7/iterm-agents/main/install.s
 
 ## 使用面板
 
+每个面板只列出当前窗口所有标签页中的窗格。搜索、状态统计、分组操作和全部标为已读都只针对当前窗口。把标签页移到另一个窗口后，会话卡片会在下次扫描时跟着移过去。
+
 | 状态 | 含义 |
 | --- | --- |
 | `running` | 智能体正在处理当前任务。 |

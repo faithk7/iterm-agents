@@ -47,6 +47,10 @@ focus its pane and clear the completion mark.
 
 ## Using the panel
 
+Each panel lists all tabs and split panes in its own window. Search, counts,
+group actions, and **Mark all done in this window as read** stay in that window.
+When you move a tab, its cards follow it on the next scan.
+
 | Status | What it means |
 | --- | --- |
 | `running` | The agent is working on a turn. |

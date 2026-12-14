@@ -336,10 +336,11 @@ async def test_slow_client_does_not_hold_up_healthy_panel():
 
 async def test_activation_timeout_releases_latest_click_and_reports_failure():
     server = AgentMonitorServer(connection=None)
+    server._scan_cache = (0, [{"id": sid, "window_id": "w1"} for sid in ("stuck", "next")])
     server._FOCUS_TIMEOUT = 0.03
     started = asyncio.Event()
 
-    async def activate(session_id):
+    async def activate(session_id, owner):
         if session_id == "stuck":
             started.set()
             await asyncio.Event().wait()
@@ -355,7 +356,7 @@ async def test_activation_timeout_releases_latest_click_and_reports_failure():
     await click("next")
     await asyncio.wait_for(server._focus_worker_task, 1)
     assert server._counts["activation_failures"] == server._counts["activations"] == 1
-    server._activate_session.assert_awaited_with("next")
+    server._activate_session.assert_awaited_with("next", "w1")
     server._broadcast_sse.assert_not_awaited()
     await click("stuck")
     await asyncio.wait_for(server._focus_worker_task, 1)
@@ -463,7 +464,10 @@ async def test_shared_scanner_cadence_and_shutdown(monkeypatch):
 
 async def test_large_unchanged_scans_share_display_rows_and_bound_metrics():
     server = AgentMonitorServer(connection=None)
-    rows = [{"id": str(i), "name": "private", "agent_state": "idle"} for i in range(120)]
+    rows = [
+        {"id": str(i), "name": "private", "agent_state": "idle", "window_id": f"w{i % 6}"}
+        for i in range(120)
+    ]
     server._scan_sessions = AsyncMock(return_value=rows)
     server._broadcast_sse = AsyncMock()
     for i in range(150):
@@ -472,6 +476,7 @@ async def test_large_unchanged_scans_share_display_rows_and_bound_metrics():
         server._focused_by_window[owner] = str(i % 120)
         request = SimpleNamespace(query={"window": owner, "cached": "1"})
         data = json.loads((await server._handle_sessions(request)).text)
+        assert len(data) == 20
         assert [r["id"] for r in data if r["focused"]] == [str(i % 120)]
     await asyncio.sleep(0)
     server._broadcast_sse.assert_awaited_once_with("sessions-changed")

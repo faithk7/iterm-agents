@@ -9,7 +9,7 @@ import pytest
 from iterm_agents.ui import AGENT_MONITOR_HTML
 
 
-def test_panels_bind_independently_before_cross_window_activation() -> None:
+def test_panels_only_load_and_act_on_their_own_window() -> None:
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node.js is needed to exercise the panel JavaScript")
@@ -30,7 +30,6 @@ function makePanel(savedName = '', probeRule = true) {
   const frames = [];
   const timeouts = [];
   let resolveBinding;
-  let resolveInitialPoll;
   let ownerKey = false;
   let clock = 1000;
   let probeReads = 0;
@@ -95,23 +94,17 @@ function makePanel(savedName = '', probeRule = true) {
         keyWindow = rows.find(row => row.id === session).window_id;
         return Promise.resolve({ok: true});
       }
-      if (url.startsWith('/api/sessions') &&
-          !new URL('http://panel' + url).searchParams.has('window')) {
-        return new Promise(resolve => { resolveInitialPoll = () => resolve({
-          json: async () => rows.map(row => ({...row, focused: false})),
-        }); });
-      }
       const windowId = new URL('http://panel' + url).searchParams.get('window');
       return Promise.resolve({headers: {
         get: () => rows.some(row => row.window_id === windowId) ? 'present' : 'missing',
-      }, json: async () => rows.map(row => ({
+      }, json: async () => rows.filter(row => row.window_id === windowId).map(row => ({
         ...row, focused: row.id === focus[windowId],
       }))});
     },
   });
   vm.runInContext(script, context);
   return {context, requests, sources, timeouts, documentEvents, frames, flash,
-    bind: () => resolveBinding(), initialPoll: () => resolveInitialPoll(),
+    bind: () => resolveBinding(),
     setOwnerKey: key => { ownerKey = key; },
     probe: () => { clock += 1000; vm.runInContext('checkOwnerWindow()', context); },
     tick: () => { clock += 250; vm.runInContext('checkOwnerWindow()', context); },
@@ -171,13 +164,15 @@ async function settle() {for (let i = 0; i < 40; i++) await Promise.resolve();}
     false, 'an unbound panel must show its first-click instruction');
   a.documentEvents.pointerdown.forEach(fn => fn({target: {closest: () => null}, button: 0}));
   assert.equal(vm.runInContext("document.getElementById('focus-hint').textContent", a.context),
-    'Connecting focus marker…');
-  const firstClick = vm.runInContext("focusSession('two')", a.context);
-  assert.equal(activations.length, 0, 'binding must finish before activating another window');
+    'Connecting to this window…');
+  await vm.runInContext('loadSessions(); clearAllDone()', a.context);
+  assert.deepEqual(a.requests, ['/api/panel-window'], 'never read or clear across windows');
   a.bind();
-  await firstClick;
+  await settle();
+  await vm.runInContext("focusSession('one')", a.context);
+  assert.deepEqual(activations, ['one']);
   a.loseFocus();
-  assert.equal(keyWindow, 'w2');
+  keyWindow = 'w2';
   assert.equal(vm.runInContext('panelWindowId', a.context), 'w1');
   assert.equal(vm.runInContext("document.getElementById('focus-hint').hidden", a.context), true,
     'successful binding removes the instruction');
@@ -189,13 +184,12 @@ async function settle() {for (let i = 0; i < 40; i++) await Promise.resolve();}
   for (const [panel, owner] of [[a, 'w1'], [b, 'w2']]) {
     assert.equal(panel.sources.at(-1).url, 'ws://panel/api/ws?window=' + owner);
     assert.ok(panel.sources[0].closed, 'binding replaces the unscoped event stream');
-    panel.initialPoll();
     await settle();
-    assert.equal(vm.runInContext('allSessions.length', panel.context), 2,
-      'a binding completed during startup must refetch without waiting for the poll timer');
-    await vm.runInContext('loadSessions()', panel.context);
-    assert.deepEqual(Array.from(vm.runInContext('allSessions.map(s => s.focused)', panel.context)),
-      owner === 'w1' ? [true, false] : [false, true]);
+    assert.deepEqual(Array.from(vm.runInContext('allSessions.map(s => s.id)', panel.context)),
+      [focus[owner]], 'binding immediately requests this window’s sessions');
+    assert.match(panel.context.document.getElementById('count').textContent, /1 sessions$/);
+    await vm.runInContext('clearAllDone()', panel.context);
+    assert.ok(panel.requests.includes('/api/clear?window=' + owner));
     assert.ok(vm.runInContext("document.getElementById('sessions').innerHTML", panel.context)
       .includes('idle current'), 'the bound panel must render the blue current-pane indicator');
     const requestsBefore = panel.requests.length;
@@ -233,11 +227,12 @@ async function settle() {for (let i = 0; i < 40; i++) await Promise.resolve();}
   await settle();
   newWindow.context.fetch = () => Promise.resolve({
     headers: {get: () => 'present'},
-    json: async () => [{id: 'one', window_id: 'w1', agent_state: 'idle'}],
+    json: async () => [],
   });
   await vm.runInContext('loadSessions()', newWindow.context);
   assert.equal(vm.runInContext('panelWindowId', newWindow.context), 'w2',
     'an older cached list must not invalidate a newly confirmed window binding');
+  assert.equal(vm.runInContext('allSessions.length', newWindow.context), 0);
   const c = makePanel();
   const abortedBinding = vm.runInContext('bindPanelWindow()', c.context);
   c.loseFocus(); c.bind();
@@ -245,7 +240,7 @@ async function settle() {for (let i = 0; i < 40; i++) await Promise.resolve();}
     'a window switch during binding must not assign the wrong owner');
   assert.equal(vm.runInContext('panelWindowId', c.context), '');
   assert.equal(vm.runInContext("document.getElementById('focus-hint').textContent", c.context),
-    'Focus connection failed. Click here to retry.');
+    'Could not connect to this window. Click to retry.');
   c.documentEvents.keydown.forEach(fn => fn({key: 'x'}));
   c.bind();
   await settle();
@@ -277,7 +272,7 @@ async function settle() {for (let i = 0; i < 40; i++) await Promise.resolve();}
   await settle();
   assert.equal(vm.runInContext('panelWindowId', f.context), '',
     'losing key status during the handshake must not assign an owner');
-  assert.ok(!['Connecting focus marker…', 'Focus connection failed. Click here to retry.']
+  assert.ok(!['Connecting to this window…', 'Could not connect to this window. Click to retry.']
     .includes(vm.runInContext("document.getElementById('focus-hint').textContent", f.context)),
     'background attempts leave the hint alone');
   keyWindow = 'w1';
@@ -317,10 +312,10 @@ async function settle() {for (let i = 0; i < 40; i++) await Promise.resolve();}
   restored.timeouts.find(timer => timer.ms === 3000).fn();
   oldSocket.emit('focus-changed', {window_id: 'w1', focused: []});
   assert.deepEqual(Array.from(vm.runInContext('allSessions.map(s => s.focused)', restored.context)),
-    [true, false], 'a closed socket cannot overwrite the restored marker');
+    [true], 'a closed socket cannot overwrite the restored marker');
   restored.sources.at(-1).emit('focus-changed', {window_id: 'w1', focused: []});
   assert.deepEqual(Array.from(vm.runInContext('allSessions.map(s => s.focused)', restored.context)),
-    [false, false], 'the reconnected socket delivers focus updates');
+    [false], 'the reconnected socket delivers focus updates');
   const hidden = makePanel('iterm-agents:window:w1');
   await settle();
   const polls = () => hidden.requests.filter(url => url.startsWith('/api/sessions')).length;
@@ -356,6 +351,8 @@ async function settle() {for (let i = 0; i < 40; i++) await Promise.resolve();}
   await settle();
   assert.equal(connected.requests.length, baseline + 1, 'periodic reconciliation still runs');
   push.emit('view-state', {search: 'two', repos: ['project'], groups: ['review']});
+  assert.equal(vm.runInContext('filteredSessions().length', connected.context), 0,
+    'search cannot find another window’s session');
   const searchValue = () => connected.context.document.getElementById('search').value;
   assert.equal(searchValue(), 'two');
   assert.ok(vm.runInContext("collapsedGroups.has('review')", connected.context));

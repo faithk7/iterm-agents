@@ -1084,12 +1084,12 @@ class AgentMonitorServer:
         sessions = self._published
         if sessions is None:
             sessions = self._display_rows(fresh=False)
-        if window_id and focused_id:
-            for i, row in enumerate(sessions):
-                if row["id"] == focused_id:
-                    sessions = sessions.copy()
-                    sessions[i] = {**row, "focused": True}
-                    break
+        if window_id:
+            sessions = [
+                {**row, "focused": True} if row["id"] == focused_id else row
+                for row in sessions
+                if row["window_id"] == window_id
+            ]
         # Cached rows can predate a new window. Their absence is not evidence
         # that its confirmed binding is invalid; use the native window snapshot.
         owner = "unknown"
@@ -1280,19 +1280,28 @@ class AgentMonitorServer:
             "focused": focused,
         }
 
+    def _window_sessions(self, window_id: str) -> set[str]:
+        # iTerm updates its layout between scans. Never act on a card that has moved.
+        if self._iterm_app is None:
+            return {r["id"] for r in self._scan_cache[1] if r["window_id"] == window_id}
+        window = self._iterm_app.get_window_by_id(window_id)
+        if window is None:
+            return set()
+        return {s.session_id for tab in window.tabs for s in tab.sessions}
+
     async def _handle_focus(self, request: web.Request) -> web.Response:
         """Queue a pane focus and clear its done mark without blocking the UI."""
         session_id = request.query.get("session", "")
         if not session_id:
             return web.Response(text="no session id", status=400)
+        owner = request.query.get("window", "")
+        if owner and session_id not in self._window_sessions(owner):
+            raise web.HTTPConflict(text="Session moved to another window")
         if self._session_state.acknowledge(session_id):
             self._publish_sessions()
 
-        # iTerm serializes activation work internally. Letting every HTTP click
-        # issue its own RPC makes fast cross-window clicks pile up and sometimes
-        # complete out of order. One worker owns that RPC stream; while it is
-        # busy, only the most recent requested destination matters.
-        self._pending_focus = session_id, request.query.get("window", "")
+        # While iTerm is activating a pane, only the newest queued click matters.
+        self._pending_focus = session_id, owner
         if self._focus_worker_task is None or self._focus_worker_task.done():
             self._focus_worker_task = asyncio.create_task(self._drain_focus_requests())
         return web.Response(text="ok")
@@ -1305,7 +1314,9 @@ class AgentMonitorServer:
                 self._pending_focus = None
                 try:
                     started = time.monotonic()
-                    await asyncio.wait_for(self._activate_session(session_id), self._FOCUS_TIMEOUT)
+                    await asyncio.wait_for(
+                        self._activate_session(session_id, owner), self._FOCUS_TIMEOUT
+                    )
                     self._activation_ms.append((time.monotonic() - started) * 1000)
                     self._counts["activations"] += 1
                 except Exception:
@@ -1315,9 +1326,11 @@ class AgentMonitorServer:
         finally:
             self._focus_worker_task = None
 
-    async def _activate_session(self, session_id: str) -> None:
+    async def _activate_session(self, session_id: str, owner: str) -> None:
         """Activate one session, using the cached object before a full lookup."""
 
+        if owner and session_id not in self._window_sessions(owner):
+            raise LookupError("Session moved while activation was queued")
         # Fast path: the session object from the last scan activates in a
         # single RPC — a fresh app snapshot costs hundreds of ms.
         session = self._sessions_by_id.get(session_id)
@@ -1337,6 +1350,8 @@ class AgentMonitorServer:
         self._index_layout(iterm2_app)
 
         for window in iterm2_app.terminal_windows:
+            if owner and window.window_id != owner:
+                continue
             for tab in window.tabs:
                 for session in tab.sessions:
                     if session.session_id == session_id:
@@ -1347,12 +1362,18 @@ class AgentMonitorServer:
         raise LookupError("Session closed before activation")
 
     async def _handle_clear(self, request: web.Request) -> web.Response:
-        """Mark done agents as read without focusing; one session, or all when omitted."""
+        """Mark one session or the owning window's done sessions as read."""
         session_id = request.query.get("session", "")
+        window_id = request.query.get("window", "")
         if session_id:
+            if window_id and session_id not in self._window_sessions(window_id):
+                raise web.HTTPConflict(text="Session is no longer in this window")
             self._session_state.acknowledge(session_id)
+        elif window_id:
+            for member in self._window_sessions(window_id):
+                self._session_state.acknowledge(member)
         else:
-            self._session_state.acknowledge_all()
+            raise web.HTTPBadRequest(text="Expected a window or session")
         self._publish_sessions()
         return web.Response(text="ok")
 
@@ -1361,6 +1382,9 @@ class AgentMonitorServer:
         session_id = request.query.get("session", "")
         if not session_id:
             return web.Response(text="no session id", status=400)
+        window_id = request.query.get("window", "")
+        if window_id and session_id not in self._window_sessions(window_id):
+            raise web.HTTPConflict(text="Session is no longer in this window")
         self._session_state.set_label(session_id, request.query.get("label", ""))
         self._publish_sessions()
         return web.Response(text="ok")
@@ -1751,7 +1775,9 @@ class AgentMonitorServer:
             order[scope] = list(dict.fromkeys([*saved, *items]))
         return order
 
-    async def _close_group(self, group_id: str, confirmed: object) -> web.Response:
+    async def _close_group(
+        self, group_id: str, confirmed: object, rows: dict[str, SessionRow]
+    ) -> web.Response:
         if (
             not isinstance(confirmed, list)
             or not confirmed
@@ -1761,12 +1787,12 @@ class AgentMonitorServer:
         if group_id:
             members = [
                 row["id"]
-                for row in self._scan_cache[1]
+                for row in rows.values()
                 if (group := self._group_for_row(row)) is not None and group["id"] == group_id
             ]
         else:
             members = list(dict.fromkeys(confirmed))
-            if not set(members) <= {row["id"] for row in self._scan_cache[1]}:
+            if not set(members) <= rows.keys():
                 raise web.HTTPConflict(text="Selected sessions changed")
         if sorted(confirmed) != sorted(members):
             raise web.HTTPConflict(text="Group membership changed")
@@ -1792,6 +1818,7 @@ class AgentMonitorServer:
         source_id: str,
         destination_ids: list[str],
         *,
+        window_id: str,
         before: bool,
     ) -> bool:
         app = await iterm2.app.async_get_app(self.connection)
@@ -1800,8 +1827,13 @@ class AgentMonitorServer:
         destination = app.get_session_by_id(destination_id, include_buried=False) if app else None
         if app is None or source is None or destination is None:
             raise web.HTTPNotFound(text="A session is no longer available.")
-        _, source_tab = app.get_window_and_tab_for_session(source)
-        _, destination_tab = app.get_window_and_tab_for_session(destination)
+        source_window, source_tab = app.get_window_and_tab_for_session(source)
+        destination_window, destination_tab = app.get_window_and_tab_for_session(destination)
+        if window_id and any(
+            window is None or window.window_id != window_id
+            for window in (source_window, destination_window)
+        ):
+            raise web.HTTPConflict(text="A pane moved to another window.")
         if source_tab is None or destination_tab is None:
             raise web.HTTPConflict(text="A session no longer belongs to a tab.")
         if not set(destination_ids) <= {pane.session_id for pane in destination_tab.sessions}:
@@ -1839,12 +1871,13 @@ class AgentMonitorServer:
         source_id: str,
         destination_id: object,
         before: object,
+        rows: dict[str, SessionRow],
+        window_id: str,
     ) -> bool:
         if not source_id or not isinstance(destination_id, str) or source_id == destination_id:
             raise web.HTTPBadRequest(text="Expected two distinct sessions.")
         if not isinstance(before, bool):
             raise web.HTTPBadRequest(text="Expected a before flag.")
-        rows = {row["id"]: row for row in self._scan_cache[1]}
         if source_id not in rows or (destination_id and destination_id not in rows):
             raise web.HTTPNotFound(text="A session is no longer available.")
         if group is None or rows[source_id].get("root_repo", "") != group["root_repo"]:
@@ -1852,7 +1885,7 @@ class AgentMonitorServer:
         scope = (group["root_repo"], group["id"])
         source_key = f"session:{source_id}"
         items = [item for item in self._sidebar_order().get(scope, []) if item != source_key]
-        members = [item.removeprefix("session:") for item in items]
+        members = [key for item in items if (key := item.removeprefix("session:")) in rows]
         if not members or (destination_id and destination_id not in members):
             raise web.HTTPConflict(text="The destination is no longer in that group.")
         destinations = [destination_id] if destination_id else members
@@ -1864,7 +1897,9 @@ class AgentMonitorServer:
         try:
             async with self._layout_lock:
                 moved = await asyncio.wait_for(
-                    self._move_session_into_tab(source_id, destinations, before=before),
+                    self._move_session_into_tab(
+                        source_id, destinations, window_id=window_id, before=before
+                    ),
                     6,
                 )
         except iterm2.capabilities.AppVersionTooOld as error:
@@ -1881,6 +1916,27 @@ class AgentMonitorServer:
         self._item_order[scope] = items
         return moved
 
+    def _group_for_edit(self, group: SessionGroup, rows: dict[str, SessionRow]) -> SessionGroup:
+        # Keep a split group intact until a window changes its appearance or position.
+        old_id = group["id"]
+        members = {sid for sid, gid in self._session_group_ids.items() if gid == old_id}
+        if members <= rows.keys():
+            return group
+        new_id = uuid4().hex
+        root = group["root_repo"]
+        order = self._sidebar_order()
+        items = order[(root, "")]
+        items.insert(items.index(f"group:{old_id}") + 1, f"group:{new_id}")
+        self._item_order[(root, "")] = items
+        local = members & rows.keys()
+        self._item_order[(root, new_id)] = [
+            key for key in order[(root, old_id)] if key.removeprefix("session:") in local
+        ]
+        for sid in local:
+            self._session_group_ids[sid] = new_id
+        self._groups[new_id] = {**group, "id": new_id}
+        return self._groups[new_id]
+
     async def _handle_group(self, request: web.Request) -> web.Response:
         """Edit repo-scoped groups of live session cards."""
         if request.content_type != "application/json":
@@ -1893,11 +1949,13 @@ class AgentMonitorServer:
             raise web.HTTPBadRequest(text="Expected an object")
 
         action = data.get("action")
+        window_id = data.get("window", "")
         session_id = data.get("session", "")
         group_id = data.get("group", "")
         name = data.get("name", "")
         color = data.get("color", "")
-        if not all(isinstance(value, str) for value in (action, session_id, group_id, name, color)):
+        fields = (action, window_id, session_id, group_id, name, color)
+        if not all(isinstance(v, str) for v in fields):
             raise web.HTTPBadRequest(text="Expected text fields")
         name = name.strip()
         if action in ("create", "rename") and not 1 <= len(name) <= 40:
@@ -1911,9 +1969,14 @@ class AgentMonitorServer:
             raise web.HTTPForbidden(text="This action must come from the Agents panel.")
         if self._moving_group_pane:
             raise web.HTTPConflict(text="A pane move is already running.")
-        group = self._groups.get(group_id) if group_id else None
+        live = self._window_sessions(window_id) if window_id else None
+        by_id = {r["id"]: r for r in self._scan_cache[1] if live is None or r["id"] in live}
+        local_groups = {
+            group["id"] for row in by_id.values() if (group := self._group_for_row(row))
+        }
+        group = self._groups.get(group_id) if group_id in local_groups else None
         if action == "close":
-            return await self._close_group(group_id, data.get("sessions"))
+            return await self._close_group(group_id, data.get("sessions"), by_id)
 
         pane_moved = None
         if action == "move-pane":
@@ -1922,12 +1985,13 @@ class AgentMonitorServer:
                 session_id,
                 data.get("destination", ""),
                 data.get("before", False),
+                by_id,
+                window_id,
             )
         elif action in ("create", "move"):
             ids = data.get("sessions", [session_id])
             if not isinstance(ids, list) or not ids or not all(isinstance(i, str) for i in ids):
                 raise web.HTTPBadRequest(text="Expected session IDs")
-            by_id = {row["id"]: row for row in self._scan_cache[1]}
             if any(i not in by_id for i in ids):
                 raise web.HTTPNotFound(text="Session is no longer available")
             rows = [by_id[i] for i in ids]
@@ -1962,10 +2026,17 @@ class AgentMonitorServer:
             if not session_id and group is None:
                 raise web.HTTPNotFound(text="Group is no longer available")
             source = f"session:{session_id}" if session_id else f"group:{group_id}"
+            local_keys = {f"session:{i}" for i in by_id} | {f"group:{i}" for i in local_groups}
+            if source not in local_keys or target not in local_keys:
+                raise web.HTTPConflict(text="Item is no longer in this window")
             for scope, items in self._sidebar_order().items():
                 if source in items and target in items:
                     if source != target:
-                        items.remove(source)
+                        if not session_id and group is not None:
+                            group = self._group_for_edit(group, by_id)
+                            source = f"group:{group['id']}"
+                        if source in items:
+                            items.remove(source)
                         items.insert(items.index(target) + (0 if before else 1), source)
                         self._item_order[scope] = items
                     break
@@ -1974,6 +2045,8 @@ class AgentMonitorServer:
         elif action in ("rename", "recolor", "ungroup"):
             if group is None:
                 raise web.HTTPNotFound(text="Group is no longer available")
+            if action != "ungroup":
+                group = self._group_for_edit(group, by_id)
             if action == "rename":
                 group["name"] = name
             elif action == "recolor":
@@ -1982,7 +2055,7 @@ class AgentMonitorServer:
                 self._session_group_ids = {
                     session: key
                     for session, key in self._session_group_ids.items()
-                    if key != group_id
+                    if key != group_id or session not in by_id
                 }
         else:
             raise web.HTTPBadRequest(text="Unknown group action")

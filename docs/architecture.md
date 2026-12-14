@@ -33,8 +33,9 @@ parsers do no I/O.
    Cursor also tracks whether its screen signature has changed recently.
 4. The server keeps raw observations separate from shared display rows. The
    state tracker adds labels and confirms completion before the server compares
-   snapshots. A request overlays the owning window's focus on a copy of the
-   affected row. Cached reads cannot advance completion.
+   snapshots. Panels wait for a window binding before requesting rows. The
+   server filters the shared snapshot to that window and overlays focus on
+   a copy of the selected row. Cached reads cannot advance completion.
 5. One supervised scanner serves connected panels at roughly one-second intervals.
    After a minute without display changes, a visible panel with no agents can
    wait three seconds. Hidden idle panels can wait five. A running agent,
@@ -65,6 +66,10 @@ that the turn succeeded. Labels and acknowledgements live only in memory.
   by an older snapshot. Each window remembers its own selected pane.
 - Toolbelts are opened once per window. Background scans do not activate other
   windows, and manually hidden toolbelts stay hidden.
+- Panel actions check window membership against iTerm's live layout. If a
+  group spans windows, closing or ungrouping applies only to local members.
+  Renaming, recoloring, or reordering that group gives the local members
+  their own group so the other window keeps its settings.
 - Screen hints are tied to live composers because transcript text can quote
   the same hints. A Cursor footer that stops changing eventually expires.
 

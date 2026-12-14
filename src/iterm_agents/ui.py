@@ -82,6 +82,8 @@ AGENT_MONITOR_HTML = (
   }
   .focus-hint { background: #70b4ef18; color: var(--blue); }
 
+  .focus-hint:not([hidden]) ~ #sessions { visibility: hidden; }
+
   /* WebKit resolves :window-inactive from this WebView's own NSWindow, so the
      probe's scrollbar width reveals whether the panel's window is key. */
   #owner-probe {
@@ -243,8 +245,9 @@ AGENT_MONITOR_HTML = (
           <path d="M4.5 10h4"/>
         </svg>
       </button>
-      <button class="refresh-btn" id="clear-all" title="Mark all done as read"
-              aria-label="Mark all done as read" onclick="clearAllDone()">
+      <button class="refresh-btn" id="clear-all" disabled
+              title="Mark all done in this window as read"
+              aria-label="Mark all done in this window as read" onclick="clearAllDone()">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"
              stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="m3 8 3.2 3.2L13 4.5"/>
@@ -295,7 +298,7 @@ AGENT_MONITOR_HTML = (
            placeholder="Search sessions and groups…" oninput="searchSessions()">
   </div>
   <button class="focus-hint" id="focus-hint" onclick="bindPanelWindow()"
-          aria-live="polite">Click here to enable the blue focus marker</button>
+          aria-live="polite">Click to show sessions in this window</button>
   <div id="owner-probe" aria-hidden="true"><div style="height: 100px"></div></div>
   <div class="connection-status" id="connection-status" role="status" hidden></div>
   <div class="connection-status" id="group-status" role="status" hidden></div>
@@ -410,7 +413,7 @@ AGENT_MONITOR_HTML = (
       if (panelWindowId && !stillOwner) return true;
       if (bindingWindow) return bindingWindow;
       const hint = document.getElementById('focus-hint');
-      if (!stillOwner) hint.textContent = 'Connecting focus marker…';
+      if (!stillOwner) hint.textContent = 'Connecting to this window…';
       const epoch = panelFocusEpoch;
       bindingWindow = (async () => {
         try {
@@ -437,7 +440,7 @@ AGENT_MONITOR_HTML = (
       } finally {
         bindingWindow = null;
         if (!panelWindowId && !stillOwner) {
-          hint.textContent = 'Focus connection failed. Click here to retry.';
+          hint.textContent = 'Could not connect to this window. Click to retry.';
         }
       }
     }
@@ -618,6 +621,12 @@ AGENT_MONITOR_HTML = (
       collapsedRepos.clear();
       collapsedGroups.clear();
       document.getElementById('search').value = '';
+      selectedSessions.clear();
+      lastStates.clear();
+      finishedAt.clear();
+      allSessions = [];
+      hasSessionSnapshot = false;
+      renderSessions([]);
     }
 
     function saveView() {
@@ -1091,10 +1100,11 @@ AGENT_MONITOR_HTML = (
       }
       let message;
       try {
+        if (!panelWindowId) throw new Error('Window unavailable');
         const result = await panelRequest('/api/groups', closing || movingPane, {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify(change),
+          body: JSON.stringify({...change, window: panelWindowId}),
         }, closing ? 120000 : 8000);
         if (closing) {
           const {closed, total} = result.data;
@@ -1154,7 +1164,7 @@ AGENT_MONITOR_HTML = (
 
     async function markSessionRead(sessionId) {
       try {
-        await panelRequest('/api/clear?session=' + encodeURIComponent(sessionId));
+        await panelRequest(panelUrl('/api/clear') + '&session=' + encodeURIComponent(sessionId));
       } catch(e) {
         showStatus('group-status', 'Could not mark the session as read.');
         return;
@@ -1220,7 +1230,7 @@ AGENT_MONITOR_HTML = (
 
     async function saveLabel(sessionId, label) {
       try {
-        await panelRequest('/api/label?session=' + encodeURIComponent(sessionId) +
+        await panelRequest(panelUrl('/api/label') + '&session=' + encodeURIComponent(sessionId) +
                     '&label=' + encodeURIComponent(label));
       } catch(e) {
         showStatus('group-status', 'Could not save the label.');
@@ -1265,6 +1275,7 @@ AGENT_MONITOR_HTML = (
     let lastSuccessfulPollAt = 0;
 
     async function loadSessions(force) {
+      if (!panelWindowId) return;
       if (!force && Date.now() < nextSessionRetryAt) return;
       if (loadingSessions) {
         reloadSessionsPending = true;
@@ -1276,22 +1287,23 @@ AGENT_MONITOR_HTML = (
       try {
         const url = panelUrl('/api/sessions');
         const {response: res, data: sessions} = await panelRequest(
-          url + (url.includes('?') ? '&' : '?') + 'cached=1' +
+          url + '&cached=1' +
           (document.hidden ? '&hidden=1' : ''), true);
         if (!Array.isArray(sessions)) throw new Error('Invalid session snapshot');
-        // An unbound request may finish after the first-click handshake.
+        // A previous owner's request may finish after rebinding.
         if (requestedWindowId !== panelWindowId) return;
         // Old rows can predate this window. Only the native window snapshot
         // can invalidate its binding; never guess from a missing cached row.
-        if (panelWindowId && res.headers?.get('X-Agents-Window') === 'missing') {
+        if (res.headers?.get('X-Agents-Window') === 'missing') {
           resetView();
           panelWindowId = '';
           latestFocus = null;
           window.name = '';
           const hint = document.getElementById('focus-hint');
           hint.hidden = false;
-          hint.textContent = 'Click here to enable the blue focus marker';
+          hint.textContent = 'Click to show sessions in this window';
           connectEvents();
+          return;
         }
         const live = new Set();
         for (const s of sessions) {
@@ -1318,6 +1330,7 @@ AGENT_MONITOR_HTML = (
         connectionStatus(res.headers?.get('X-Agents-Stale') === '1'
           ? 'Updates paused. Showing the last available statuses.' : '');
       } catch(e) {
+        if (requestedWindowId !== panelWindowId) return;
         sessionFailures++;
         nextSessionRetryAt = Date.now() + Math.min(15000, 1000 * 2 ** (sessionFailures - 1));
         connectionStatus(sessionFailures >= 3
@@ -1613,8 +1626,9 @@ AGENT_MONITOR_HTML = (
     }
 
     async function clearAllDone() {
+      if (!panelWindowId) return;
       try {
-        await panelRequest('/api/clear');
+        await panelRequest(panelUrl('/api/clear'));
         await loadSessions(true);
       } catch(e) {
         showStatus('group-status', 'Could not clear done marks.');
@@ -1622,8 +1636,7 @@ AGENT_MONITOR_HTML = (
     }
 
     async function focusSession(sessionId) {
-      // Bind the source panel before a card click can activate another window.
-      if (!panelWindowId) await bindPanelWindow();
+      if (!panelWindowId) return;
       try {
         await panelRequest('/api/focus?session=' + encodeURIComponent(sessionId) +
           '&window=' + encodeURIComponent(panelWindowId));

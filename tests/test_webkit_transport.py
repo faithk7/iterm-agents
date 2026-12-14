@@ -582,7 +582,7 @@ function waitFor(condition, message) {
         assert process.returncode == 0 and output.strip() == b"DONE groups worked", (
             output.decode() + errors.decode()
         )
-        server._activate_session.assert_awaited_once_with("s-1")
+        server._activate_session.assert_awaited_once_with("s-1", "w1")
         native_close.assert_awaited_once_with(None, sessions=["s-2", "s-3"], force=False)
     finally:
         if process.returncode is None:
@@ -768,7 +768,7 @@ for (let i = 1; i < 6; i++) {
         assert elapsed is not None, output.decode()
         assert int(elapsed[1]) < 1000, output.decode()
         print(f"Native WebKit, six panel connections: card request {int(elapsed[1])} ms")
-        server._activate_session.assert_awaited_once_with("s-1")
+        server._activate_session.assert_awaited_once_with("s-1", "w1")
     finally:
         if process.returncode is None:
             process.kill()
@@ -784,6 +784,8 @@ async def test_webkit_deadline_preserves_cards_and_recovers(webkit_probe: Path, 
     rows = [{"id": "s-1", "name": "agent", "window_id": "w1", "agent_state": "idle"}]
     server._scan_cache = (time.monotonic(), rows)
     html = AGENT_MONITOR_HTML.replace(
+        "<script>", "<script>window.name = 'iterm-agents:window:w1';", 1
+    ).replace(
         "}, deadline);", "}, window.testRequestDeadline || deadline);"
     ).replace(
         "</body>", r'''

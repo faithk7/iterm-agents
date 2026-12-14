@@ -371,12 +371,27 @@ class TestAgentMonitorServer:
         await server._refresh_focused_rows()
         reads = AsyncMock(return_value=app)
         monkeypatch.setattr("iterm_agents.server.iterm2.app.async_get_app", reads)
-        await server._activate_session("s-2")
+        await server._activate_session("s-2", "w1")
         activate.assert_awaited_once()
         reads.assert_not_awaited()
         assert server._selected_tabs_by_window == {"w1": "t2"}
         assert server._focused_by_window == {"w1": "s-2"}
         await asyncio.gather(*server._detached_tasks)
+
+    async def test_queued_click_does_not_follow_a_pane_to_another_window(self) -> None:
+        server = AgentMonitorServer(connection=None)
+        app = _App({"w1": True, "w2": True})
+        target = _ScanSession(1)
+        target.async_activate = AsyncMock()
+        app.terminal_windows[0].tabs = [_ScanTab([target], "s-1")]
+        server._index_layout(app)
+        server._broadcast_sse = AsyncMock()
+        await server._handle_focus(SimpleNamespace(query={"session": "s-1", "window": "w1"}))
+        app.terminal_windows[1].tabs.append(app.terminal_windows[0].tabs.pop())
+        await server._focus_worker_task
+        await asyncio.gather(*server._detached_tasks)
+        target.async_activate.assert_not_awaited()
+        server._broadcast_sse.assert_awaited_once_with("focus-failed", window_id="w1")
 
     async def test_window_switch_burst_keeps_existing_markers_without_refreshing(
         self, monkeypatch: pytest.MonkeyPatch
@@ -538,14 +553,16 @@ class TestAgentMonitorServer:
             responses = await asyncio.wait_for(
                 asyncio.gather(*(server._handle_sessions(request) for _ in range(3))), timeout=0.1
             )
-            assert [json.loads(response.text)[0]["id"] for response in responses] == [
-                "existing"
-            ] * 3
+            assert all(json.loads(response.text) == [] for response in responses)
+            first = SimpleNamespace(query={"cached": "1", "window": "w1"})
+            cached = await asyncio.wait_for(server._handle_sessions(first), timeout=0.1)
+            assert json.loads(cached.text)[0]["id"] == "existing"
             assert scan.await_count == 1
             assert all(response.headers["X-Agents-Window"] == "present" for response in responses)
         finally:
             release.set()
             await refreshing
+        assert json.loads((await server._handle_sessions(request)).text)[0]["id"] == "new"
 
     async def test_cached_panels_share_background_refresh_and_get_update_event(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1271,24 +1288,103 @@ class TestAgentMonitorServer:
         assert server._focused_by_window == {"w1": "s-22", "w2": "s-33"}
         assert [row["window_id"] for row in rows] == ["w1", "w1", "w2"]
 
-    async def test_each_panel_only_receives_its_own_focus(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        server = AgentMonitorServer(connection=None)  # type: ignore[arg-type]
+    async def test_each_panel_only_receives_its_own_sessions_and_focus(self) -> None:
+        server = AgentMonitorServer(connection=None)
         rows = [
-            {"id": "s-1", "window_id": "w1", "focused": True},
-            {"id": "s-2", "window_id": "w2", "focused": True},
+            {"id": "a", "window_id": "w1", "focused": True},
+            {"id": "b", "window_id": "w1", "focused": False},
+            {"id": "c", "window_id": "w2", "focused": True},
         ]
-        server._focused_by_window = {"w1": "s-1", "w2": "s-2"}
-        monkeypatch.setattr(server, "_scan_sessions", AsyncMock(return_value=rows))
-        for window_id, expected in (
-            ("w1", [True, False]), ("w2", [False, True]), ("", [False, False])
-        ):
-            response = await server._handle_sessions(SimpleNamespace(query={"window": window_id}))
-            assert [row["focused"] for row in json.loads(response.text)] == expected
-        assert [row["focused"] for row in rows] == [True, True], (
-            "Projection must not mutate the shared cache"
-        )
+        server._focused_by_window = {"w1": "a", "w2": "c"}
+        server._scan_sessions = AsyncMock(return_value=rows)
+
+        async def panel(owner):
+            response = await server._handle_sessions(SimpleNamespace(query={"window": owner}))
+            return {r["id"]: r["focused"] for r in json.loads(response.text)}
+
+        assert await panel("w1") == {"a": True, "b": False}
+        assert await panel("w2") == {"c": True}
+        assert await panel("missing") == {}
+        assert await panel("") == {"a": False, "b": False, "c": False}
+        assert [row["focused"] for row in rows] == [True, False, True]
+        server._scan_sessions.assert_awaited_once()
+        rows[1] = {**rows[1], "window_id": "w2"}
+        await server._refresh_sessions(force=True)
+        assert await panel("w1") == {"a": True}
+        assert await panel("w2") == {"b": False, "c": True}
+        await asyncio.gather(*server._detached_tasks)
+
+    async def test_done_marks_are_cleared_only_in_the_owning_window(self) -> None:
+        from aiohttp import web
+
+        server = AgentMonitorServer(connection=None)
+        rows = [
+            {"id": i, "window_id": w, "agent_type": "claude", "agent_state": "running"}
+            for i, w in (("a", "w1"), ("b", "w1"), ("c", "w2"))
+        ]
+        server._scan_sessions = AsyncMock(return_value=rows)
+        await server._refresh_sessions(force=True)
+        server._scan_sessions.return_value = [{**row, "agent_state": "idle"} for row in rows]
+        await server._refresh_sessions(force=True)
+        assert all(row["awaiting_user"] for row in server._published)
+        with pytest.raises(web.HTTPBadRequest):
+            await server._handle_clear(SimpleNamespace(query={}))
+        with pytest.raises(web.HTTPConflict):
+            await server._handle_clear(SimpleNamespace(query={"window": "w1", "session": "c"}))
+        await server._handle_clear(SimpleNamespace(query={"window": "w1"}))
+        assert [r["id"] for r in server._published if r["awaiting_user"]] == ["c"]
+        await asyncio.gather(*server._detached_tasks)
+
+    async def test_split_group_actions_stay_local(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from aiohttp import web
+
+        server = AgentMonitorServer(connection=None)
+        server._scan_sessions = AsyncMock(return_value=[
+            {"id": i, "window_id": w, "root_repo": "~/project"}
+            for i, w in (("a", "w1"), ("b", "w2"), ("c", "w1"), ("d", "w2"))
+        ])
+        await server._refresh_sessions(force=True)
+
+        async def post(action, **data):
+            return await server._handle_group(SimpleNamespace(
+                content_type="application/json", headers={"Origin": server.url.rstrip("/")},
+                json=AsyncMock(return_value={"action": action, **data}),
+            ))
+
+        await post("create", sessions=["a", "b"], name="Review", color="#79b8f3")
+        group = server._session_group_ids["a"]
+        close = AsyncMock(return_value=SimpleNamespace(
+            close_response=SimpleNamespace(statuses=[iterm2.api_pb2.CloseResponse.USER_DECLINED])
+        ))
+        monkeypatch.setattr(iterm2.rpc, "async_close", close)
+        with pytest.raises(web.HTTPConflict):
+            await post("close", window="w1", group=group, sessions=["a", "b"])
+        with pytest.raises(web.HTTPConflict):
+            await post("close", window="w1", sessions=["b"])
+        with pytest.raises(web.HTTPConflict):
+            await post("reorder", window="w1", group=group, target="session:d", before=True)
+        with pytest.raises(web.HTTPNotFound):
+            await post("move", window="w1", sessions=["d"], group=group)
+        app = _App({"w1": True, "w2": True})
+        tab = _ScanTab([SimpleNamespace(session_id="a")])
+        server._iterm_app = app
+        app.terminal_windows[1].tabs.append(tab)
+        with pytest.raises(web.HTTPConflict):
+            await post("close", window="w1", group=group, sessions=["a"])
+        with pytest.raises(web.HTTPConflict):
+            await server._handle_focus(SimpleNamespace(query={"window": "w1", "session": "a"}))
+        close.assert_not_awaited()
+        app.terminal_windows[0].tabs.append(app.terminal_windows[1].tabs.pop())
+        await post("close", window="w1", group=group, sessions=["a"])
+        close.assert_awaited_once_with(None, sessions=["a"], force=False)
+        await asyncio.gather(*server._detached_tasks)
+        await post("rename", window="w1", group=group, name="Local")
+        local = server._session_group_ids["a"]
+        assert server._groups[local]["name"] == "Local"
+        assert server._groups[group]["name"] == "Review"
+        await post("ungroup", window="w1", group=local)
+        assert server._session_group_ids == {"b": group}
+        await asyncio.gather(*server._detached_tasks)
 
     async def test_panel_binding_refreshes_the_current_window_without_activating_it(
         self, monkeypatch: pytest.MonkeyPatch
