@@ -1,10 +1,11 @@
 """Regression checks for conversation hints and layout group persistence."""
 
+import asyncio
 import json
 import shlex
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, call
+from unittest.mock import ANY, AsyncMock, call
 
 import iterm2
 import pytest
@@ -33,6 +34,12 @@ from iterm_agents.server import AgentMonitorServer
             "claude --resume 01a24715-5cee-7443-82f0-3907eb919b1c",
         ),
         ("claude --resume 'A session name'", "", "claude --resume 'A session name'"),
+        ("agy --conversation=abc-123", "", "agy --conversation abc-123"),
+        ("agy -r abc-123", "agy", "agy --conversation abc-123"),
+        ("agy --resume=abc-123", "agy", "agy --conversation abc-123"),
+        ("agy --conversation=--help", "agy", None),
+        ("agy --resume bad; echo", "agy", None),
+        ("agy --continue", "", None),
         ("devin -r", "", None),
         ("devin -r --help", "", None),
         ("devin -r raft; echo bad", "", None),
@@ -191,8 +198,13 @@ async def test_restore_adds_all_saved_tabs_to_the_panel_window(
     monkeypatch.setattr(server, "_index_layout", lambda _app: None)
     monkeypatch.setattr(server, "_refresh_sessions", AsyncMock())
 
+    server._window_ids = {"owner"}
+    ready = asyncio.Event()
+    async def wait_ready(session, conversation, queue):
+        await ready.wait()
+    server._wait_ready = wait_ready
     result = await server._edit_layout("restore", {
-        "window": "owner", "layout": "saved", "selected": ["first", "second"],
+        "window": "owner", "layout": "saved", "selected": ["second", "first"], "panes": ["second", "first", "shell"],
     })
 
     assert result == {"warnings": []}
@@ -202,8 +214,12 @@ async def test_restore_adds_all_saved_tabs_to_the_panel_window(
     restored_first.async_split_pane.assert_awaited_once()
     split_tab.async_update_layout.assert_awaited_once()
     assert restored_second.async_activate.await_args == call()
+    await asyncio.sleep(0.01)
+    assert resume.await_args_list == [call(None, restored_first, first, ANY)]
+    ready.set()
+    await asyncio.wait_for(asyncio.gather(*server._detached_tasks), 2)
     assert resume.await_args_list == [
-        call(None, restored_first, first), call(None, restored_second, second),
+        call(None, restored_first, first, ANY), call(None, restored_second, second, ANY),
     ]
     restarted = AgentMonitorServer(connection=None)  # type: ignore[arg-type]
     restarted._load_sidebar(sidebar)
@@ -234,7 +250,8 @@ async def test_restore_adds_all_saved_tabs_to_the_panel_window(
     assert set(server._session_group_ids) == {"new-second"}
     create_tab.assert_awaited_once()
     restored_second.async_activate.assert_awaited()
-    resume.assert_awaited_once_with(None, restored_second, second)
+    await asyncio.wait_for(asyncio.gather(*server._detached_tasks), 2)
+    resume.assert_awaited_once_with(None, restored_second, second, ANY)
 
 
 def test_history_import_and_retention(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -281,3 +298,174 @@ def test_partial_selection_preserves_proportions_focus_and_group_order() -> None
     assert result["groups"] == [{"members": ["d", "a", "f"]}]
     assert column["children"][0]["size"] == [40, 10]
     assert layouts.select_panes(layout, {"f"})["active_tab"] == 0
+
+
+REFERENCE = "123e4567-e89b-12d3-a456-426614174000"
+
+
+@pytest.mark.parametrize(
+    ("agent", "output"),
+    [
+        ("codex", f"To continue this session, run codex resume {REFERENCE}"),
+        ("codex", f"To continue this session, run:\n  codex resume {REFERENCE}\n"
+                  "Or run codex resume --all and select my-thread."),
+        ("agy", f"Resume with -c (or command below):\nagy --conversation={REFERENCE}"),
+    ],
+)
+def test_exit_requires_final_matching_instruction(agent, output):
+    assert layouts.exit_hint(output, agent) == {"agent": agent, "reference": REFERENCE}
+    assert layouts.exit_hint(output + "\nnewer output", agent) is None
+    assert layouts.exit_hint(output, "agy" if agent == "codex" else "codex") is None
+    assert layouts.exit_hint(output.replace(REFERENCE, "--last"), agent) is None
+
+
+async def test_capture_reads_only_finished_command_excluding_shell_prompt(monkeypatch):
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(layouts, "Transaction", lambda _: nullcontext())
+    running = SimpleNamespace(state=layouts.PromptState.RUNNING, unique_id="running", command="codex")
+    fresh = SimpleNamespace(unique_id="new", prompt_range=iterm2.CoordRange(
+        iterm2.Point(0, 9), iterm2.Point(6, 9),
+    ))
+    monkeypatch.setattr(layouts, "async_get_last_prompt", AsyncMock(side_effect=[running, fresh]))
+    previous = SimpleNamespace(state=layouts.PromptState.FINISHED, output_range=iterm2.CoordRange(
+        iterm2.Point(0, 6), iterm2.Point(6, 9),
+    ))
+    by_id = AsyncMock(return_value=previous)
+    monkeypatch.setattr(layouts, "async_get_prompt_by_id", by_id)
+    lines = ["› Ask Codex to do anything", "GPT-6", "? for shortcuts"]
+    screen = SimpleNamespace(number_of_lines=3, line=lambda i: SimpleNamespace(string=lines[i]))
+    session = SimpleNamespace(
+        session_id="s", async_get_screen_contents=AsyncMock(return_value=screen),
+        async_send_text=AsyncMock(), async_get_contents=AsyncMock(return_value=[
+            SimpleNamespace(string="To continue this session, run:", hard_eol=True),
+            SimpleNamespace(string="  codex resume " + REFERENCE[:20], hard_eol=False),
+            SimpleNamespace(string=REFERENCE[20:], hard_eol=True),
+        ]),
+    )
+    result = await layouts.capture_exit(None, session, "codex", lambda: True)
+    assert result == {"agent": "codex", "reference": REFERENCE}
+    session.async_send_text.assert_awaited_once_with("/exit\r", suppress_broadcast=True)
+    by_id.assert_awaited_once_with(None, "s", "running")
+    session.async_get_contents.assert_awaited_once_with(6, 3)
+    lines[0] = "› unsent input"
+    monkeypatch.setattr(layouts, "async_get_last_prompt", AsyncMock(return_value=running))
+    with pytest.raises(layouts.LayoutError):
+        await layouts.capture_exit(None, session, "codex", lambda: True)
+    assert session.async_send_text.await_count == 1
+
+
+async def test_resume_rechecks_prompt_before_sending(monkeypatch, tmp_path):
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(layouts, "Transaction", lambda _: nullcontext())
+    session = SimpleNamespace(session_id="s", async_send_text=AsyncMock())
+    pane = {"conversation": {"agent": "agy", "reference": REFERENCE}, "path": str(tmp_path)}
+    clean = dict(unique_id="prompt", state=layouts.PromptState.EDITING,
+                 command="", working_directory=str(tmp_path))
+    for override in ({"command": "pending"}, {"state": layouts.PromptState.UNKNOWN},
+                     {"unique_id": "other"}, {"working_directory": "/"}):
+        monkeypatch.setattr(layouts, "async_get_last_prompt", AsyncMock(side_effect=[
+            SimpleNamespace(**clean), SimpleNamespace(**{**clean, **override}),
+        ]))
+        assert await layouts.resume_in_pane(None, session, pane, lambda: True)
+    monkeypatch.setattr(layouts, "async_get_last_prompt", AsyncMock(return_value=SimpleNamespace(**clean)))
+    assert await layouts.resume_in_pane(None, session, pane, lambda: False)
+    session.async_send_text.assert_not_awaited()
+    assert not await layouts.resume_in_pane(None, session, pane, lambda: True)
+    session.async_send_text.assert_awaited_once_with(f"agy --conversation {REFERENCE}\n", suppress_broadcast=True)
+
+
+async def test_resume_timeout_pauses_and_stop_never_launches_next_or_retries(monkeypatch):
+    from iterm_agents.server import ResumeQueue
+
+    server = AgentMonitorServer(connection=None)
+    queue = server._resume_queue = ResumeQueue("w", 2)
+    queue.gate.set()
+    server._window_ids = {"w"}
+    resume = AsyncMock(return_value="")
+    monkeypatch.setattr("iterm_agents.server.resume_in_pane", resume)
+    server._wait_ready = AsyncMock(side_effect=asyncio.TimeoutError)
+    paused = asyncio.Event()
+    server._resume_changed = lambda q: paused.set() if q.issue else None
+    steps = [(SimpleNamespace(session_id="s"), {"conversation": {"agent": "codex"}})] * 2
+    task = asyncio.create_task(server._run_resumes(queue, steps))
+    await asyncio.wait_for(paused.wait(), 1)
+    assert not queue.gate.is_set()
+    assert queue.issue and queue.index == 1 and not task.done()
+    data = {"action": "stop", "window": "other", "queue": queue.id}
+    request = SimpleNamespace(headers={"Origin": server.url.rstrip("/")},
+                              content_type="application/json", json=AsyncMock(return_value=data))
+    with pytest.raises(web.HTTPConflict):
+        await server._handle_layout(request)
+    data["window"] = "w"
+    await server._handle_layout(request)
+    await asyncio.wait_for(task, 1)
+    assert server._resume_queue is None
+    assert resume.await_count == 1
+
+
+async def test_ready_requires_fresh_target_and_exact_command(monkeypatch):
+    import time
+    from iterm_agents.server import ResumeQueue
+
+    server = AgentMonitorServer(connection=None)
+    queue = ResumeQueue("w", 1)
+    session = SimpleNamespace(session_id="s")
+    row = {"id": "s", "agent_type": "codex", "window_id": "w", "agent_pid": 20}
+    conversation = {"agent": "codex", "reference": REFERENCE}
+    async def scan():
+        server._scan_cache = (time.monotonic(), [row])
+    server._refresh_sessions = AsyncMock(side_effect=scan)
+    server._screen_text = AsyncMock(side_effect=["Loading…", "› Ask Codex to do anything\n? for shortcuts"])
+    prompts = AsyncMock(side_effect=[
+        SimpleNamespace(state=layouts.PromptState.RUNNING, command=f"codex resume {ref}")
+        for ref in ["wrong", REFERENCE, REFERENCE]
+    ])
+    monkeypatch.setattr("iterm_agents.server.async_get_last_prompt", prompts)
+    await asyncio.wait_for(server._wait_ready(session, conversation, queue), 3)
+    assert prompts.await_count == 3
+    assert server._screen_text.await_count == 2
+
+
+async def test_capture_is_incremental_and_refuses_changed_agent(monkeypatch, tmp_path):
+    monkeypatch.setattr(layouts, "layout_path", lambda: tmp_path / "layout.json")
+    panes = [
+        {"id": agent, "title": agent, "agent": agent, "path": str(tmp_path), "conversation": None}
+        for agent in ("codex", "agy")
+    ]
+    snapshot = {"id": "first", "tabs": [{"root": pane} for pane in panes], "groups": []}
+    layouts.save_layout(snapshot)
+    layouts.save_layout({**snapshot, "id": "newer"})
+    sessions = [SimpleNamespace(session_id=p["id"]) for p in panes]
+    window = SimpleNamespace(tabs=[SimpleNamespace(sessions=sessions)])
+    app = SimpleNamespace(get_window_by_id=lambda _: window)
+    monkeypatch.setattr(iterm2.app, "async_get_app", AsyncMock(return_value=app))
+    server = AgentMonitorServer(connection=None)
+    server._refresh_sessions = AsyncMock()
+    row = {"window_id": "w", "id": "codex", "agent_type": "codex", "agent_pid": 91,
+           "agent_state": "idle"}
+    server._scan_cache = (1, [row])
+    capture = AsyncMock(return_value={"agent": "codex", "reference": REFERENCE})
+    monkeypatch.setattr("iterm_agents.server.capture_exit", capture)
+    request = {"layout": "first", "window": "w", "pane": "codex", "pid": 90}
+    with pytest.raises(layouts.LayoutError):
+        await server._edit_layout("capture", request)
+    row["agent_state"] = "running"
+    request["pid"] = 91
+    with pytest.raises(layouts.LayoutError):
+        await server._edit_layout("capture", request)
+    capture.assert_not_awaited()
+    row["agent_state"] = "idle"
+    await server._edit_layout("capture", request)
+    with pytest.raises(layouts.LayoutError):
+        await server._edit_layout("capture", request)
+    assert capture.await_count == 1
+    with pytest.raises(layouts.LayoutError):
+        await server._edit_layout("attach", {**request, "hints": {"agy": "codex resume wrong"}})
+    newer, first = layouts.load_history()
+    assert newer["id"] == "newer" and first["id"] == "first"
+    assert first["tabs"][0]["root"]["conversation"] == capture.return_value
+    assert first["tabs"][1]["root"]["conversation"] is None
+    await server._edit_layout("attach", {**request, "hints": {"agy": "agy -r other"}})
+    assert layouts.load_history()[1]["tabs"][1]["root"]["conversation"]["reference"] == "other"

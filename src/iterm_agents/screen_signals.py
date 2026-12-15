@@ -205,3 +205,24 @@ def _cursor_footer_lines(screen_text: str) -> list[str]:
     if previous >= 0:
         start = previous
     return [line.strip() for line in lines[start:] if line.strip()]
+
+
+def empty_agent_prompt(agent: str, text: str) -> bool:
+    """Require the live, empty composer before sending /exit or advancing a launch."""
+    lines = [line.strip() for line in text.rstrip().splitlines()[-6:]]
+    if not lines or screen_shows_active_turn(AgentType(agent), text):
+        return False
+    if agent == "agy":
+        return (
+            len(lines) >= 4
+            and lines[-4].startswith("──")
+            and lines[-3] == ">"
+            and lines[-2].startswith("──")
+            and lines[-1].startswith("? for shortcuts")
+        )
+    return (
+        agent == "codex"
+        and "? for shortcuts" in lines[-1]
+        and next((line for line in reversed(lines[-4:-1]) if line.startswith("\u203a")), None)
+        in ("\u203a", "\u203a Ask Codex to do anything", "\u203a Ask a follow-up question")
+    )

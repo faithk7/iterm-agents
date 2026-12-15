@@ -80,6 +80,9 @@ AGENT_MONITOR_HTML = (
     width: 100%; padding: 7px 12px; margin-bottom: 8px; overflow-wrap: anywhere;
     background: #ebc78118; color: var(--gold); border-radius: var(--radius); font-size: 11px;
   }
+  #resume-queue { background: #70b4ef18; color: var(--ink); }
+  #resume-queue progress { width: 100%; accent-color: var(--blue); }
+  #resume-queue button { color: var(--blue); padding: 4px 8px; font-size: 12px; }
   .focus-hint { background: #70b4ef18; color: var(--blue); }
 
   .focus-hint:not([hidden]) ~ #sessions { visibility: hidden; }
@@ -302,6 +305,13 @@ AGENT_MONITOR_HTML = (
   <div id="owner-probe" aria-hidden="true"><div style="height: 100px"></div></div>
   <div class="connection-status" id="connection-status" role="status" hidden></div>
   <div class="connection-status" id="group-status" role="status" hidden></div>
+  <section id="resume-queue" class="connection-status" hidden>
+    <div id="resume-note" role="status"></div>
+    <progress id="resume-meter" aria-label="Resume progress"></progress>
+    <button id="resume-show" onclick="focusSession(this.dataset.session)">Show</button>
+    <button id="resume-toggle" onclick="controlResume(this.dataset.action)">Pause</button>
+    <button onclick="controlResume('stop')">Stop</button>
+  </section>
   <div class="connection-status" id="layout-status" role="status" hidden></div>
   <div id="sessions"><div class="no-results">Loading sessions…</div></div>
   <div class="count" id="count"></div>
@@ -368,6 +378,40 @@ AGENT_MONITOR_HTML = (
       if (message && id !== 'connection-status')
         statusTimers.set(id, setTimeout(() => showStatus(id, ''), STATUS_MS));
       else statusTimers.delete(id);
+    }
+
+    let lastQueue = '';
+    function showQueue(value) {
+      if (lastQueue === value) return;
+      lastQueue = value;
+      const box = document.getElementById('resume-queue');
+      box.hidden = !value;
+      if (!value) return;
+      const queue = JSON.parse(value);
+      box.dataset.queue = queue.id;
+      document.getElementById('resume-show').dataset.session = queue.session;
+      const meter = document.getElementById('resume-meter');
+      meter.max = queue.total;
+      meter.value = Math.max(0, queue.index - 1);
+      const toggle = document.getElementById('resume-toggle');
+      toggle.dataset.action = queue.paused ? 'continue' : 'pause';
+      toggle.textContent = queue.paused ? (queue.issue ? 'Skip' : 'Continue') : 'Pause';
+      document.getElementById('resume-note').textContent =
+        (queue.paused ? 'Paused' : 'Starting') + ' ' + queue.agent +
+        ' · ' + queue.index + '/' + queue.total + (queue.issue ? ' · ' + queue.issue : '');
+    }
+
+    async function controlResume(action) {
+      const queue = document.getElementById('resume-queue').dataset.queue;
+      try {
+        await panelRequest('/api/layout', false, {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({action, queue, window: panelWindowId}),
+        });
+      } catch {
+        showStatus('layout-status', 'Could not update the resume queue.');
+      }
+      loadSessions(true);
     }
 
     let layoutPopupPending = false;
@@ -616,6 +660,7 @@ AGENT_MONITOR_HTML = (
     let viewEdited = false;
     let viewTimer = null;
     function resetView() {
+      showQueue('');
       clearTimeout(viewTimer);
       viewEdited = false;
       collapsedRepos.clear();
@@ -1305,6 +1350,8 @@ AGENT_MONITOR_HTML = (
           connectEvents();
           return;
         }
+        const progress = res.headers?.get('X-Agents-Resume');
+        showQueue(progress?.startsWith('{') ? progress : '');
         const live = new Set();
         for (const s of sessions) {
           live.add(s.id);
@@ -1771,6 +1818,11 @@ AGENT_MONITOR_HTML = (
         view.groups.forEach(id => collapsedGroups.add(id));
         pendingFocusReveal = '';
         renderSessions(filteredSessions());
+      });
+      es.addEventListener('resume-finished', e => {
+        if (eventsSource !== es) return;
+        showQueue('');
+        showStatus('layout-status', JSON.parse(e.data));
       });
       es.addEventListener('focus-failed', () => {
         showStatus('group-status', 'Could not activate that session. Try again.');

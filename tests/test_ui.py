@@ -865,6 +865,22 @@ assert.ok(element('count').textContent.includes('0 done'));
     {...move, before: true}, move, {...move, destination: ''}, move,
   ]);
 
+  const beforeQueue = writes;
+  const queue = {id: 'queue', index: 2, total: 3, agent: 'agy', session: 'two'};
+  const updateQueue = vm.runInContext('showQueue', context);
+  updateQueue(JSON.stringify(queue));
+  assert.equal(element('resume-queue').hidden, false);
+  assert.equal(element('resume-meter').value, 1);
+  assert.equal(element('resume-show').dataset.session, 'two');
+  assert.equal(element('resume-toggle').textContent, 'Pause');
+  updateQueue(JSON.stringify({...queue, paused: true}));
+  assert.equal(element('resume-toggle').textContent, 'Continue');
+  updateQueue(JSON.stringify({...queue, paused: true, issue: 'Startup unconfirmed.'}));
+  assert.equal(element('resume-toggle').textContent, 'Skip');
+  updateQueue('');
+  assert.equal(element('resume-queue').hidden, true);
+  assert.equal(writes, beforeQueue, 'progress should not replace any cards');
+
   const notices = new Map();
   let timerId = 0;
   context.setTimeout = (fn, delay) => {

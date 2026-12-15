@@ -83,7 +83,7 @@ int main(int argc, char **argv) {
 
 @pytest.mark.parametrize(
     ("mode", "selection"),
-    [("save", ""), ("resume", "one"), ("resume", "all"), ("resume", "group")],
+    [("save", ""), ("resume", "one"), ("resume", "all"), ("resume", "group"), ("resume", "shells")],
 )
 async def test_layout_picker_in_separate_webview(
     webkit_probe: Path, mode: str, selection: str,
@@ -98,8 +98,17 @@ async def test_layout_picker_in_separate_webview(
 
     async def edit(action, data):
         requests.append(data)
+        if action == "inspect" and data.get("exit"):
+            return {"panes": [
+                {**panes[0], "agent": "codex", "pid": 11, "state": "idle"},
+                {**panes[1], "agent": "agy", "pid": 22, "state": "running"},
+            ]}
         if action == "inspect":
             return {"panes": panes}
+        if action == "save" and data.get("exit"):
+            return {"layout": "fresh"}
+        if action == "capture":
+            raise web.HTTPBadRequest(text="Check the pane.")
         if action == "save":
             return {"tabs": 9, "groups": 5} if data["hints"] else {"tabs": 1, "groups": 0}
         if action == "load":
@@ -165,6 +174,9 @@ async function waitFor(condition, message) {
     const finish = finishLayout;
     finishLayout = message => { notice = message; finish(message); };
     check(document.activeElement.id === 'layout-title', 'dialog heading gets keyboard focus');
+    const actions = [...dialog.querySelectorAll('#layout-actions button')];
+    check(actions.length === 4 && actions.every(b => b.offsetTop === actions[0].offsetTop)
+      && dialog.scrollWidth === dialog.clientWidth, 'all four save actions fit on one row');
     press('Save layout only', 'Saving layout…');
     await waitFor(() => !dialog.open, 'layout-only save');
     check(notice === 'Layout saved with 1 tab.', 'single-tab notice');
@@ -180,6 +192,16 @@ async function waitFor(condition, message) {
     press('Save Layout', 'Saving layout…');
     await waitFor(() => !dialog.open, 'selected save');
     check(notice === 'Layout saved with 9 tabs and 5 custom groups.', 'tab and group counts');
+    openSaveLayout();
+    press('Exit & Save…', 'Finding conversations…');
+    await waitFor(() => button('Exit & Save (1)'), 'exit choices');
+    const exits = dialog.querySelectorAll('.layout-choice input[type=checkbox]');
+    check(exits[0].checked && exits[1].disabled && !exits[1].checked, 'idle only');
+    press('Exit & Save (1)', 'Saving layout…');
+    await waitFor(() => button('Save commands'), 'missing ID');
+    dialog.querySelector('input[type=text]').value = 'codex resume demo';
+    button('Save commands').click();
+    await waitFor(() => !dialog.open, 'manual recovery');
   } else {
     check(statusText() === 'Loading saved layout…', 'Resume is visible while loading');
     check(!button('Cancel').disabled, 'Resume can be dismissed while loading');
@@ -190,18 +212,22 @@ async function waitFor(condition, message) {
     check(dialog.clientWidth >= 500 && dialog.scrollWidth === dialog.clientWidth, 'wide picker');
     check(dialog.textContent.includes('Shell only') && !dialog.querySelector('b'), 'shell title');
     if (params.get('selection') === 'all') {
-      press('Resume selected', 'Restoring layout…');
+      press('Resume 2 conversations', 'Restoring layout…');
+    } else if (params.get('selection') === 'shells') {
+      dialog.querySelector('#resume-available').click();
+      check(!dialog.querySelector('.pane-row label:last-child input:checked'), 'all shells');
+      press('Restore layout only', 'Restoring layout…');
     } else if (params.get('selection') === 'group') {
       check(dialog.textContent.includes('No conversations saved'), 'layout-only preview');
       dialog.querySelector('#all-panes').click();
       dialog.querySelector('.group-head input').click();
-      press('Restore selected', 'Restoring layout…');
+      press('Restore layout only', 'Restoring layout…');
     } else {
       picker.selectedIndex = 1;
       picker.dispatchEvent(new Event('change'));
       const all = dialog.querySelector('#all-panes');
       all.click();
-      check(button('Restore selected').disabled, 'cannot restore an empty selection');
+      check(button('Restore layout only').disabled, 'cannot restore an empty selection');
       const group = dialog.querySelector('.group-head input');
       group.click();
       check(all.indeterminate && group.checked, 'select a whole group');
@@ -211,10 +237,10 @@ async function waitFor(condition, message) {
       check(group.indeterminate && rows[0].querySelectorAll('input')[1].disabled,
         'partial group');
       dialog.querySelector('#resume-available').click();
-      check(button('Restore selected') && !rows[1].querySelectorAll('input')[1].checked,
+      check(button('Restore layout only') && !rows[1].querySelectorAll('input')[1].checked,
         'restore without launching');
       rows[1].querySelectorAll('input')[1].click();
-      press('Resume selected', 'Restoring layout…');
+      press('Resume 1 conversation', 'Restoring layout…');
     }
     await waitFor(() => !dialog.open, 'restore');
   }
@@ -248,14 +274,19 @@ async function waitFor(condition, message) {
             {"action": "inspect", "window": "w1"},
             {"action": "save", "window": "w1", "name": "Review",
              "hints": {"two": "claude --resume 'Named session'"}},
+            {"action": "inspect", "window": "w1", "exit": True},
+            {"action": "save", "window": "w1", "name": "Review", "exit": True, "hints": {}},
+            {"action": "capture", "window": "w1", "layout": "fresh", "pane": "one", "pid": 11},
+            {"action": "attach", "window": "w1", "layout": "fresh",
+             "hints": {"one": "codex resume demo"}},
         ] if mode == "save" else [
             {"action": "load", "window": "w1"},
             {
                 "action": "restore", "window": "w1",
                 "layout": "older" if selection == "one" else "saved",
                 "panes": {"one": ["two"], "group": ["one", "two"],
-                          "all": ["one", "two", "shell"]}[selection],
-                "selected": {"one": ["two"], "group": [], "all": ["one", "two"]}[selection],
+                          "shells": ["one", "two", "shell"], "all": ["one", "two", "shell"]}[selection],
+                "selected": {"one": ["two"], "group": [], "shells": [], "all": ["one", "two"]}[selection],
             },
         ])
     finally:

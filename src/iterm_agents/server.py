@@ -7,10 +7,12 @@ import contextlib
 import json
 import os
 import re
+import shlex
 import time
 import weakref
 from collections import Counter, deque
 from collections.abc import Callable, Coroutine
+from dataclasses import dataclass, field
 from itertools import pairwise
 from pathlib import Path
 from typing import Any, TypedDict
@@ -30,15 +32,18 @@ import iterm2.session
 import iterm2.tool
 import iterm2.window
 from aiohttp import web
+from iterm2.prompt import PromptState, async_get_last_prompt
 
 from iterm_agents.detector import detect_agents
 from iterm_agents.git_info import get_git_info
 from iterm_agents.layout_dialog import LAYOUT_DIALOG_HTML, show_layout_dialog
 from iterm_agents.layouts import (
+    Conversation,
     GroupLayout,
     Layout,
     LayoutError,
     Pane,
+    capture_exit,
     capture_tree,
     layout_path,
     load_history,
@@ -57,6 +62,7 @@ from iterm_agents.recovery import register_panel, register_reload_menu
 from iterm_agents.screen_signals import (
     cursor_activity_signature,
     cursor_turn_is_live,
+    empty_agent_prompt,
     screen_shows_active_turn,
 )
 from iterm_agents.session_state import SessionStateTracker
@@ -114,6 +120,32 @@ def _panes_are_stacked(root: iterm2.session.Splitter, above_id: str, below_id: s
     )
 
 
+@dataclass
+class ResumeQueue:
+    window: str
+    total: int
+    id: str = field(default_factory=lambda: uuid4().hex)
+    gate: asyncio.Event = field(default_factory=asyncio.Event)
+    index: int = 0
+    agent: str = ""
+    session_id: str = ""
+    issue: str = ""
+    stopped: bool = False
+
+    def status(self) -> str:
+        return json.dumps(
+            {
+                "id": self.id,
+                "index": self.index,
+                "total": self.total,
+                "agent": self.agent,
+                "session": self.session_id,
+                "paused": not self.gate.is_set(),
+                "issue": self.issue,
+            }
+        )
+
+
 class AgentMonitorServer:
     """Coordinate panel requests, session scans, and iTerm2 focus events.
 
@@ -163,6 +195,7 @@ class AgentMonitorServer:
         self._closing_sessions: set[str] = set()
         self._moving_group_pane = False
         self._layout_lock = asyncio.Lock()
+        self._resume_queue: ResumeQueue | None = None
         self._layout_dialog_windows: set[str] = set()
         self._cursor_footer: dict[str, tuple[str, float]] = {}
         self._scan_lock = asyncio.Lock()
@@ -1099,6 +1132,9 @@ class AgentMonitorServer:
             sessions,
             headers={
                 "X-Agents-Window": owner,
+                "X-Agents-Resume": self._resume_queue.status()
+                if self._resume_queue and self._resume_queue.window == window_id
+                else "",
                 "X-Agents-Stale": "1"
                 if (self._scan_error or time.monotonic() - timestamp > self._STALE_AFTER)
                 else "0",
@@ -1119,6 +1155,9 @@ class AgentMonitorServer:
         # A window the user hides by hand stays marked and is not reopened.
         window_ids = {w.window_id for w in iterm2_app.terminal_windows}
         self._window_ids = window_ids
+        if self._resume_queue and self._resume_queue.window not in window_ids:
+            self._resume_queue.stopped = True
+            self._resume_queue.gate.set()
         for closed in self._panel_views.keys() - window_ids:
             del self._panel_views[closed]
         for closed in self._disconnected_panels.keys() - window_ids:
@@ -1526,8 +1565,24 @@ class AgentMonitorServer:
         action = data.get("action")
         if action == "open":
             return await self._open_layout_dialog(data)
-        if action not in ("inspect", "save", "load", "restore", "resume"):
+        if action in ("pause", "continue", "stop"):
+            queue = self._resume_queue
+            if not queue or queue.window != data.get("window") or queue.id != data.get("queue"):
+                raise web.HTTPConflict(text="This resume queue is no longer active.")
+            if queue.stopped:
+                raise web.HTTPConflict(text="This queue has stopped.")
+            if action == "pause":
+                queue.gate.clear()
+            else:
+                if action == "stop":
+                    queue.stopped = True
+                queue.gate.set()
+            self._resume_changed(queue)
+            return web.json_response({})
+        if action not in ("inspect", "save", "load", "restore", "resume", "capture", "attach"):
             raise web.HTTPBadRequest(text="Unknown layout action.")
+        if self._resume_queue and action in ("restore", "resume", "capture"):
+            raise web.HTTPConflict(text="Finish the current resume queue first.")
         if self._layout_lock.locked():
             raise web.HTTPConflict(text="A layout operation is already running.")
         async with self._layout_lock:
@@ -1550,7 +1605,7 @@ class AgentMonitorServer:
     async def _edit_layout(self, action: str, data: dict[str, Any]) -> dict[str, Any]:
         window_id = data.get("window")
         window: iterm2.window.Window | None = None
-        if action in ("inspect", "save", "restore", "resume"):
+        if action in ("inspect", "save", "restore", "resume", "capture", "attach"):
             app = await iterm2.app.async_get_app(self.connection)
             if app is None or not isinstance(window_id, str):
                 raise LayoutError("Connect this Agents panel to its terminal window and try again.")
@@ -1558,6 +1613,10 @@ class AgentMonitorServer:
             if window is None or not window.tabs:
                 raise LayoutError("This terminal window is no longer available.")
 
+        if action == "inspect" and data.get("exit"):
+            await self._refresh_sessions(force=True)
+            if self._scan_error:
+                raise LayoutError("Cannot verify agents. Try again after a successful scan.")
         if action in ("inspect", "save"):
             assert window is not None
             tabs = list(window.tabs)
@@ -1569,6 +1628,21 @@ class AgentMonitorServer:
             agents = {row["id"]: row.get("agent_type", "") for row in self._scan_cache[1]}
             metadata = await self._layout_panes(sessions, agents)
 
+        if action == "inspect" and data.get("exit"):
+            observed = {row["id"]: row for row in self._scan_cache[1]}
+            return {
+                "panes": [
+                    {
+                        **pane,
+                        "pid": observed[sid]["agent_pid"],
+                        "state": observed[sid]["agent_state"],
+                    }
+                    for sid, pane in metadata.items()
+                    if sid in observed
+                    and observed[sid]["agent_type"] == pane["agent"]
+                    and pane["agent"] in ("agy", "codex")
+                ]
+            }
         if action == "inspect":
             hints = await asyncio.gather(
                 *(
@@ -1614,6 +1688,8 @@ class AgentMonitorServer:
                 "groups": self._capture_layout_groups(set(metadata)),
             }
             await asyncio.to_thread(save_layout, saved)
+            if data.get("exit"):
+                return {"layout": saved["id"]}
             return {
                 "tabs": len(saved["tabs"]),
                 "groups": len(saved["groups"]),
@@ -1639,6 +1715,70 @@ class AgentMonitorServer:
         if snapshot is None:
             raise web.HTTPConflict(text="This layout is no longer saved. Open Resume again.")
         saved_panes = {pane["id"]: pane for tab in snapshot["tabs"] for pane in panes(tab["root"])}
+        if action == "attach":
+            commands = data.get("hints")
+            if (
+                not isinstance(commands, dict)
+                or not commands
+                or not commands.keys() <= saved_panes.keys()
+            ):
+                raise LayoutError("Choose a saved pane.")
+            for sid, hint in commands.items():
+                pane = saved_panes[sid]
+                agent = pane["agent"]
+                if agent not in ("agy", "codex") or pane["conversation"]:
+                    raise LayoutError("This pane already has a conversation or is unsupported.")
+                parsed = parse_resume_hint(hint, agent) if isinstance(hint, str) else None
+                if not parsed:
+                    raise LayoutError(f"Paste a valid {agent} command for {pane['title']}.")
+                pane["conversation"] = parsed
+            await asyncio.to_thread(save_layout, snapshot)
+            return {}
+        if action == "capture":
+            assert window is not None and isinstance(window_id, str)
+            sid = data.get("pane")
+            if not isinstance(sid, str) or sid not in saved_panes:
+                raise LayoutError("Choose a saved pane.")
+            pane = saved_panes[sid]
+            agent = pane["agent"]
+            if agent not in ("agy", "codex") or pane["conversation"]:
+                raise LayoutError("This pane cannot be captured.")
+            session = next(
+                (s for t in window.tabs for s in t.sessions if s.session_id == sid), None
+            )
+            if not session:
+                raise LayoutError("Pane moved or closed.")
+            if not pane["path"]:
+                raise LayoutError("Working directory unavailable. Left open.")
+            await self._refresh_sessions(force=True)
+
+            def allowed() -> bool:
+                return (
+                    not self._scan_error
+                    and sid in self._window_sessions(window_id)
+                    and any(
+                        r["id"] == sid
+                        and r["window_id"] == window_id
+                        and r["agent_type"] == agent
+                        and r["agent_pid"] == data.get("pid")
+                        and r["agent_pid"] > 0
+                        and r["agent_state"] == "idle"
+                        for r in self._scan_cache[1]
+                    )
+                )
+
+            if not allowed():
+                raise LayoutError("Agent changed or busy. Left open.")
+            try:
+                pane["conversation"] = await asyncio.wait_for(
+                    capture_exit(self.connection, session, agent, allowed), timeout=15
+                )
+            except LayoutError:
+                raise
+            except Exception as error:
+                raise LayoutError("Could not confirm exit. Check the pane.") from error
+            await asyncio.to_thread(save_layout, snapshot)
+            return {}
         if "panes" in data:
             ids = data["panes"]
             if (
@@ -1651,7 +1791,8 @@ class AgentMonitorServer:
             ):
                 raise LayoutError("Choose panes from this saved layout.")
             snapshot = select_panes(snapshot, set(ids))
-            saved_panes = {i: saved_panes[i] for i in ids}
+            keep = set(ids)
+            saved_panes = {i: p for i, p in saved_panes.items() if i in keep}
         conversations = {i: pane for i, pane in saved_panes.items() if pane["conversation"]}
         selected = data.get("selected")
         if (
@@ -1671,7 +1812,7 @@ class AgentMonitorServer:
         profiles = {}
         for pane in targets:
             path = pane["path"]
-            if not path or not os.path.isdir(path):
+            if not path or not await asyncio.to_thread(os.path.isdir, path):
                 label = path or pane["title"]
                 warning = f"{label}: folder unavailable. Opened in the home directory."
                 if warning not in warnings:
@@ -1695,18 +1836,100 @@ class AgentMonitorServer:
                 if not self._save_sidebar():
                     warnings.append("Could not save custom groups for the next monitor restart.")
 
-        outcomes = await asyncio.gather(
-            *(resume_in_pane(self.connection, restored[i], conversations[i]) for i in selected),
-            return_exceptions=True,
-        )
-        for pane_id, outcome in zip(selected, outcomes, strict=True):
-            if isinstance(outcome, BaseException):
-                title = conversations[pane_id]["title"]
-                warnings.append(f"{title}: could not send the resume command.")
-            elif outcome:
-                warnings.append(outcome)
+        if selected:
+            assert isinstance(window_id, str)
+            queue = self._resume_queue = ResumeQueue(window_id, len(selected))
+            queue.gate.set()
+            chosen = set(selected)
+            steps = [(restored[i], pane) for i, pane in conversations.items() if i in chosen]
+            self._spawn_detached(self._run_resumes(queue, steps))
         self._spawn_detached(self._refresh_sessions(force=True))
         return {"warnings": warnings}
+
+    def _resume_changed(self, queue: ResumeQueue) -> None:
+        self._spawn_detached(self._broadcast_sse("sessions-changed", window_id=queue.window))
+
+    async def _wait_ready(
+        self, session: iterm2.session.Session, conversation: Conversation, queue: ResumeQueue
+    ) -> None:
+        agent = conversation["agent"]
+        sent = time.monotonic()
+        while True:
+            await asyncio.sleep(0.5)
+            if queue.stopped:
+                return
+            await self._refresh_sessions()
+            observed, rows = self._scan_cache
+            if self._scan_error or observed <= sent:
+                continue
+            if any(
+                r["id"] == session.session_id
+                and r["window_id"] == queue.window
+                and r["agent_type"] == agent
+                and r["agent_pid"] > 0
+                for r in rows
+            ):
+                if agent not in ("codex", "agy"):
+                    return
+                prompt = await async_get_last_prompt(self.connection, session.session_id)
+                if (
+                    prompt
+                    and prompt.state == PromptState.RUNNING
+                    and shlex.split(prompt.command or "")
+                    == shlex.split(resume_command(conversation))
+                    and empty_agent_prompt(agent, await self._screen_text(session) or "")
+                ):
+                    return
+
+    async def _run_resumes(
+        self, queue: ResumeQueue, steps: list[tuple[iterm2.session.Session, Pane]]
+    ) -> None:
+        failures = 0
+        try:
+            for index, (session, pane) in enumerate(steps, 1):
+                await asyncio.wait_for(queue.gate.wait(), timeout=300)
+                if queue.stopped or queue.window not in (self._window_ids or ()):
+                    queue.stopped = True
+                    break
+                conversation = pane["conversation"]
+                assert conversation
+                queue.index, queue.agent, queue.issue = index, conversation["agent"], ""
+                queue.session_id = session.session_id
+                self._resume_changed(queue)
+
+                def allowed(session: iterm2.session.Session = session) -> bool:
+                    return not queue.stopped and session.session_id in self._window_sessions(
+                        queue.window
+                    )
+
+                try:
+                    queue.issue = await asyncio.wait_for(
+                        resume_in_pane(self.connection, session, pane, allowed), timeout=8
+                    )
+                    if not queue.issue:
+                        await asyncio.wait_for(
+                            self._wait_ready(session, conversation, queue), timeout=15
+                        )
+                except Exception:
+                    queue.issue = "Startup unconfirmed. Check the pane."
+                if queue.issue and not queue.stopped:
+                    failures += 1
+                    queue.gate.clear()
+                    self._resume_changed(queue)
+                    await asyncio.wait_for(queue.gate.wait(), timeout=300)
+                if queue.stopped:
+                    break
+                if index < queue.total:
+                    await asyncio.sleep(0.5)
+        except asyncio.TimeoutError:
+            queue.stopped = True
+        finally:
+            self._resume_queue = None
+            self._resume_changed(queue)
+            message = "Resume stopped." if queue.stopped else "Resume complete."
+            if failures:
+                message += f" {failures} unconfirmed."
+            await self._broadcast_sse("resume-finished", message, window_id=queue.window)
 
     def _load_sidebar(self, path: Path) -> None:
         self._sidebar_path = path

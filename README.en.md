@@ -104,21 +104,30 @@ what to reopen.
 | Save option | What reopens |
 | --- | --- |
 | **Save layout only** | Shells in the saved directories |
-| **Choose conversations** | Shells and the Codex, Claude Code, or Devin conversations you select |
+| **Choose conversations** | Selected Codex, agy, Claude Code, or Devin conversations with detected or pasted resume commands |
+| **Exit & Save…** | The layout and conversations captured when selected idle Codex or agy sessions exit |
 
-If you choose to save conversations, check the ones you want, paste any missing
-resume commands, and click **Save Layout**.
+**Exit & Save…** shows the agents before you confirm. It saves the layout first,
+then sends `/exit` to each checked agent with a recognized empty prompt. Running
+agents and drafts are skipped. Each captured ID is saved immediately. If a
+capture fails, paste the missing resume command or keep the layout as saved.
+Terminal panes stay open. Automatic capture and launch require iTerm2 Shell Integration.
 
 ### Restore a layout, group, or pane
 
-1. Click **Resume** and pick a layout by name or date.
-2. Leave all panes selected to restore the whole window. For a single group,
-   clear **Select all**, then check the group. Expand it to choose individual panes.
-3. Clear **Resume available conversations** if you only want shells. Click
-   **Resume selected** to continue conversations or **Restore selected** to open shells.
+1. Click **Resume** and pick a layout. The newest is selected by default.
+2. Use **Select all panes**, the group checkboxes, or individual pane checkboxes
+   to choose which panes to open. Expand a group to see its conversations.
+3. Leave **Resume all** checked to start every saved conversation. Clear **Resume**
+   on any pane to open a shell there, or clear **Resume all** for shells only.
+4. Click **Resume** with the conversation count or **Restore layout only**.
 
-The selection opens in new tabs in the current window. Existing tabs stay
-open. The monitor skips empty tabs and resizes the remaining panes to fit.
+The panel opens the selected panes in new tabs in the current window, leaving
+existing tabs open. It starts conversations one at a time in saved pane order.
+Use **Show** to visit the current pane, **Pause** to wait before the next launch,
+or **Stop** to leave the remaining panes as shells. If startup is uncertain,
+check the pane and choose **Skip** to continue. The panel never resends a command
+automatically. A paused queue stops after five minutes.
 
 ## Troubleshooting
 

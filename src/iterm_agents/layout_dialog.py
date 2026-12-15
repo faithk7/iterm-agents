@@ -184,6 +184,7 @@ LAYOUT_DIALOG_HTML = (
   #layout-actions {
     display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; padding-top: 8px;
   }
+  #layout-actions:has(> button:nth-child(4)) button { padding-inline: 12px; flex-grow: 1; }
   #layout-actions button:last-child:not(:only-child) {
     color: #152c40; background: var(--blue); font-weight: 600;
   }
@@ -222,6 +223,7 @@ LAYOUT_DIALOG_HTML = (
   }
   .tree-toolbar, .pane-row { justify-content: space-between; }
   .tree-toolbar, .resume-option { padding: 9px 4px; }
+  #layout-choices:has(.layout-choice) > label { padding: 6px 4px; }
   .tree-toolbar button { color: var(--blue); background: #70b4ef18; padding: 5px 10px; }
   .tree-toolbar button:hover { background: #70b4ef30; }
   #layout-choices input[type="checkbox"] { accent-color: var(--ring); flex: none; }
@@ -319,6 +321,7 @@ LAYOUT_DIALOG_HTML = (
       layoutStatus({
         inspect: 'Finding conversations…',
         save: 'Saving layout…',
+        attach: 'Saving commands…',
         load: 'Loading saved layout…',
         restore: 'Restoring layout…',
         resume: 'Opening conversation…',
@@ -327,7 +330,7 @@ LAYOUT_DIALOG_HTML = (
         const data = await layoutRequest(action, fields);
         if (layoutDialog.open) {
           layoutStatus('');
-          onSuccess(data);
+          await onSuccess(data);
         }
       } catch (error) {
         if (layoutDialog.open) {
@@ -371,6 +374,94 @@ LAYOUT_DIALOG_HTML = (
       layoutDialog.close();
     }
 
+    function chooseExits(panes, name) {
+      const description = document.getElementById('layout-description');
+      description.textContent = panes.length
+        ? 'Exit checked idle agents one at a time. All panes stay open and are saved.'
+        : 'No Codex or agy sessions found. You can still save the layout.';
+      const choices = document.getElementById('layout-choices');
+      const all = document.createElement('label');
+      all.innerHTML = '<input type="checkbox" checked>Select all idle agents';
+      const selectAll = all.querySelector('input');
+      if (panes.some(pane => pane.state === 'idle')) choices.append(all);
+      const rows = panes.map(pane => {
+        const row = document.createElement('div');
+        row.className = 'layout-choice';
+        const label = paneLabel(pane);
+        const check = label.querySelector('input');
+        check.disabled = pane.state !== 'idle';
+        check.checked = !check.disabled;
+        const status = document.createElement('small');
+        status.textContent = check.disabled ? 'Left running · ' + pane.state : 'Idle';
+        row.append(label, status);
+        choices.append(row);
+        return {pane, check, status, row};
+      });
+      const selected = () => rows.filter(r => r.check.checked);
+      layoutActions([['Save layout only', () => {
+        const targets = selected();
+        runLayoutAction('save', {name: name.value.trim(), hints: {}, exit: true},
+          async ({layout}) => {
+            const missing = [];
+            for (const [index, item] of targets.entries()) {
+              const {pane, status} = item;
+              layoutStatus('Exiting ' + pane.agent + ' · ' + (index + 1) + ' of ' + targets.length);
+              status.textContent = 'Waiting for resume ID…';
+              try {
+                await layoutRequest('capture', {layout, pane: pane.id, pid: pane.pid});
+                status.textContent = 'Conversation saved';
+              } catch (error) {
+                status.textContent = error.message;
+                missing.push(item);
+              }
+            }
+            if (!missing.length) {
+              return finishLayout('Layout saved with ' + targets.length + ' conversations.');
+            }
+            layoutStatus('Layout saved. Check these panes and paste any missing commands.');
+            name.hidden = true;
+            choices.replaceChildren();
+            for (const item of missing) {
+              const {row, check, pane} = item;
+              check.remove();
+              item.input = document.createElement('input');
+              item.input.type = 'text';
+              item.input.placeholder = 'Paste resume command';
+              item.input.setAttribute('aria-label', 'Resume command for ' + pane.title);
+              row.append(item.input);
+              choices.append(row);
+            }
+            layoutActions([['Save commands', () => {
+              const hints = {};
+              for (const {pane, input} of missing) {
+                if (input.value.trim()) hints[pane.id] = input.value.trim();
+              }
+              if (!Object.keys(hints).length) {
+                missing[0].input.focus();
+                return;
+              }
+              runLayoutAction('attach', {layout, hints},
+                () => finishLayout('Layout and supplied commands saved.'));
+            }]]);
+            document.querySelector('#layout-actions button').textContent = 'Keep layout as saved';
+          });
+      }]]);
+      const submit = document.getElementById('layout-actions').lastElementChild;
+      function sync() {
+        const count = selected().length;
+        const total = rows.filter(row => !row.check.disabled).length;
+        selectAll.checked = count === total;
+        selectAll.indeterminate = count > 0 && count < total;
+        submit.textContent = count ? 'Exit & Save (' + count + ')' : 'Save layout only';
+      }
+      selectAll.onchange = () => {
+        for (const {check} of rows) if (!check.disabled) check.checked = selectAll.checked;
+        sync();
+      };
+      for (const {check} of rows) check.onchange = sync;
+      sync();
+    }
+
     function openSaveLayout() {
       if (layoutBusy) return;
       showLayoutDialog('Save Layout', 'Save any coding-agent conversations with this layout?');
@@ -393,12 +484,14 @@ LAYOUT_DIALOG_HTML = (
             save(Object.fromEntries(checked.map(field => [field.id, field.input.value])));
           }]]);
         })],
+        ['Exit & Save…', () => runLayoutAction('inspect', {exit: true},
+          data => chooseExits(data.panes, name))],
       ]);
     }
 
     function openResumeLayout() {
       if (layoutBusy) return;
-      showLayoutDialog('Layout history', '');
+      showLayoutDialog('Resume Workspace', '');
       return runLayoutAction('load', {}, ({history}) => {
         const description = document.getElementById('layout-description');
         if (!history.length) {
@@ -419,16 +512,16 @@ LAYOUT_DIALOG_HTML = (
           const count = (n, label) => n + ' ' + label + (n === 1 ? '' : 's');
           description.textContent = [
             count(layout.tabs, 'tab'), count(layout.groups.length, 'group'),
-            count(layout.panes.length, 'pane'), 'Opens in new tabs',
+            count(layout.panes.length, 'pane'), 'New tabs · Resume one at a time',
           ].join(' · ');
           tree.innerHTML = `
             <div class="tree-toolbar">
-              <label><input type="checkbox" id="all-panes">Select all</label>
+              <label><input type="checkbox" id="all-panes">Select all panes</label>
               <button type="button" id="expand">Expand all</button>
             </div>
             <div class="group-list"></div>
             <label class="resume-option">
-              <input type="checkbox" id="resume-available">Resume available conversations
+              <input type="checkbox" id="resume-available">Resume all
             </label>`;
           const list = tree.querySelector('.group-list');
           const all = tree.querySelector('#all-panes');
@@ -539,7 +632,8 @@ LAYOUT_DIALOG_HTML = (
             summary.textContent = count(chosen.length, 'pane') + ' · '
               + count(launches, 'conversation');
             submit.disabled = !chosen.length;
-            submit.textContent = launches ? 'Resume selected' : 'Restore selected';
+            submit.textContent = launches
+              ? 'Resume ' + count(launches, 'conversation') : 'Restore layout only';
           }
           tree.onchange = sync;
           sync();

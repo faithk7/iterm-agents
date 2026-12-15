@@ -536,3 +536,15 @@ class TestKimiScreenShowsActiveTurn:
             ]
         )
         assert not screen_shows_active_turn(AgentType.CODEX, screen)
+
+
+@pytest.mark.parametrize("agent,screen", [
+    ("agy", "──────\n> \n──────\n? for shortcuts    Gemini"),
+    ("codex", "› Ask Codex to do anything\nGPT-6\n? for shortcuts"),
+])
+def test_empty_prompt_requires_live_footer_and_no_draft(agent, screen):
+    from iterm_agents.screen_signals import empty_agent_prompt
+    assert empty_agent_prompt(agent, screen)
+    assert not empty_agent_prompt(agent, screen.replace("? for shortcuts", "esc to cancel"))
+    assert not empty_agent_prompt(agent, screen.replace("> ", "> draft").replace("› ", "› draft"))
+    assert not empty_agent_prompt(agent, screen + "\n$ ")

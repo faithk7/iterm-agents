@@ -79,17 +79,19 @@ curl -fsSL https://raw.githubusercontent.com/faithk7/iterm-agents/main/install.s
 | 保存方式 | 恢复时会打开什么 |
 | --- | --- |
 | **Save layout only** | 在原工作目录打开终端。 |
-| **Choose conversations** | 打开终端并继续选中的 Codex、Claude Code 或 Devin 对话。 |
+| **Choose conversations** | 根据自动识别或手动粘贴的命令恢复选中的 Codex、agy、Claude Code 或 Devin 对话。 |
+| **Exit & Save…** | 恢复布局和选中的空闲 Codex、agy 退出时保存的对话。 |
 
-选择 **Choose conversations** 后，勾选需要的对话。如果恢复命令为空，粘贴对应命令，再点击 **Save Layout**。
+选择 **Exit & Save…** 后，先确认要退出的智能体。面板先保存布局，再向输入框为空且可识别的智能体逐个发送 `/exit`，每获取一个对话 ID 就立即保存。正在运行或有草稿的智能体会跳过，终端窗格保持打开。如果未能获取 ID，可以粘贴恢复命令，也可以直接保留已保存的布局。自动获取和恢复对话需要安装 iTerm2 Shell Integration。
 
 ### 恢复整个布局、分组或单个窗格
 
-1. 点击 **Resume**，按名称或时间选择布局。
-2. 保持默认全选即可恢复整个窗口。只想恢复一个分组时，取消勾选 **Select all**，再勾选需要的分组。展开分组可以单独选择窗格。
-3. 如果只想打开终端，取消勾选 **Resume available conversations**。点击 **Resume selected** 继续对话，或点击 **Restore selected** 仅恢复窗格。
+1. 点击 **Resume** 选择布局，默认选中最近保存的一份。
+2. 用 **Select all panes**、分组或单个窗格的复选框决定打开哪些窗格。展开分组即可查看对话。
+3. 默认勾选 **Resume all**。取消某个窗格的 **Resume** 可只打开该终端，取消 **Resume all** 则只恢复布局。
+4. 点击带对话数量的 **Resume** 按钮或 **Restore layout only**。
 
-选中的窗格会在当前窗口的新标签页中打开，原有标签页会保留。监控程序会跳过空标签页，按比例为其余窗格分配空间。
+面板会先在当前窗口的新标签页中打开选中的窗格，保留原有标签页，再按保存时的窗格顺序逐个启动对话。点击 **Show** 查看当前窗格，**Pause** 在下一次启动前暂停，**Stop** 让剩余窗格保持在终端。若无法确认启动状态，检查窗格后可选 **Skip** 继续。面板不会自动重发命令，暂停五分钟后队列会停止。
 
 ## 常见问题
 

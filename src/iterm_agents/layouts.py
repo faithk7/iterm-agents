@@ -7,17 +7,20 @@ import json
 import os
 import re
 import shlex
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import TypedDict, TypeGuard, cast
 
 from iterm2.connection import Connection
 from iterm2.profile import InitialWorkingDirectory, LocalWriteOnlyProfile, Profile
-from iterm2.prompt import PromptState, async_get_last_prompt
+from iterm2.prompt import PromptState, async_get_last_prompt, async_get_prompt_by_id
 from iterm2.session import Session, Splitter
+from iterm2.transaction import Transaction
 from iterm2.util import Size
 from iterm2.window import Window
+
+from iterm_agents.screen_signals import empty_agent_prompt
 
 
 class LayoutError(ValueError):
@@ -65,7 +68,7 @@ class Layout(TypedDict):
     groups: list[GroupLayout]
 
 
-_RESUME = {"devin": "-r", "codex": "resume", "claude": "--resume"}
+_RESUME = {"devin": "-r", "codex": "resume", "claude": "--resume", "agy": "--conversation"}
 _UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 
 
@@ -77,16 +80,18 @@ def resume_command(conversation: Conversation) -> str:
         or not reference.isprintable()
         or reference.startswith("-")
         or not reference.strip()
-        or (agent == "devin" and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", reference))
+        or (agent in ("devin", "agy") and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", reference))
     ):
-        raise LayoutError("Enter a resume command for a specific Devin, Codex, or Claude session.")
+        raise LayoutError(
+            "Enter a resume command for a specific Devin, Codex, agy, or Claude session."
+        )
     return shlex.join((agent, _RESUME[agent], reference))
 
 
 def parse_resume_hint(hint: str, agent: str = "") -> Conversation | None:
     """Extract a conversation reference from one CLI hint or a pasted command."""
     line = hint.strip(" \t│┃║╭╮╰╯")
-    line = re.sub(r"^(?:To continue this session, run|Resume this session with:)\s+", "", line)
+    line = re.sub(r"^(?:To continue this session, run:?|Resume this session with:)\s+", "", line)
     if agent in ("codex", "claude") and (
         match := re.fullmatch(rf"Session ID:\s*({_UUID})", line, re.IGNORECASE)
     ):
@@ -98,12 +103,16 @@ def parse_resume_hint(hint: str, agent: str = "") -> Conversation | None:
         parts = shlex.split(line)
     except ValueError:
         return None
+    if len(parts) == 2 and parts[0] == "agy" and "=" in parts[1]:
+        parts = ["agy", *parts[1].split("=", 1)]
     if len(parts) != 3:
         return None
     name, option, reference = parts
     if agent and name != agent:
         return None
     if _RESUME.get(name) != option and (name, option) not in {
+        ("agy", "--resume"),
+        ("agy", "-r"),
         ("devin", "--resume"),
         ("claude", "-r"),
     }:
@@ -161,7 +170,14 @@ def load_history() -> list[Layout]:
 
 def save_layout(layout: Layout) -> None:
     # Keep the latest snapshot at the top level for older monitors.
-    write_json(layout_path(), {**layout, "history": load_history()[:29]})
+    history = load_history()
+    for index, old in enumerate(history):
+        if old["id"] == layout["id"]:
+            history[index] = layout
+            break
+    else:
+        history.insert(0, layout)
+    write_json(layout_path(), {**history[0], "history": history[1:30]})
 
 
 def _extent(node: Pane | Split, axis: int) -> int:
@@ -299,25 +315,103 @@ async def restore_tabs(
     return restored
 
 
-async def resume_in_pane(connection: Connection, session: Session, pane: Pane) -> str:
-    """Wait for a fresh shell in the saved folder before sending CLI input."""
+async def resume_in_pane(
+    connection: Connection, session: Session, pane: Pane, allowed: Callable[[], bool]
+) -> str:
+    """Send once, only to an untouched prompt in the newly restored pane."""
     conversation = pane["conversation"]
     assert conversation is not None
     command = resume_command(conversation)
     path = pane["path"]
-    label = f"{conversation['agent']} · {conversation['reference']}"
-    if not path or not os.path.isdir(path):
-        return f"{label}: saved folder unavailable. Open it manually from the correct folder."
     for _ in range(20):
         prompt = await async_get_last_prompt(connection, session.session_id)
-        if (
-            prompt is not None
-            and prompt.state in (PromptState.EDITING, PromptState.UNKNOWN)
-            and prompt.working_directory
-            and os.path.realpath(prompt.working_directory) == os.path.realpath(path)
-            and not (prompt.command or "").strip()
-        ):
-            await session.async_send_text(command + "\n", suppress_broadcast=True)
-            return ""
+        if prompt is not None:
+            if prompt.state != PromptState.EDITING or prompt.command:
+                return "Shell busy or input present."
+            directory = prompt.working_directory
+            if not path:
+                return "Saved directory unavailable."
+            if directory is not None and await asyncio.to_thread(os.path.samefile, directory, path):
+                async with Transaction(connection):
+                    current = await async_get_last_prompt(connection, session.session_id)
+                    if (
+                        not allowed()
+                        or not current
+                        or current.unique_id != prompt.unique_id
+                        or current.working_directory != prompt.working_directory
+                        or current.state != PromptState.EDITING
+                        or current.command
+                    ):
+                        return "Pane changed."
+                    await session.async_send_text(command + "\n", suppress_broadcast=True)
+                return ""
         await asyncio.sleep(0.25)
-    return f"{label}: shell prompt unavailable. Run {command} in the saved folder."
+    return "Check the saved directory and iTerm2 Shell Integration."
+
+
+def exit_hint(output: str, agent: str) -> Conversation | None:
+    """Only accept the CLI's final, specific exit instruction."""
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    if not lines:
+        return None
+    if agent == "codex":
+        if lines[-1].startswith("Or run codex resume --all and select "):
+            lines.pop()
+        if not lines:
+            return None
+        command = lines[-1]
+        if len(lines) > 1 and lines[-2] == "To continue this session, run:":
+            command = lines[-2] + " " + command
+        match = re.fullmatch(
+            rf"To continue this session, run:? +codex resume ({_UUID})", command, re.IGNORECASE
+        )
+        if match:
+            return {"agent": agent, "reference": match[1]}
+    if agent == "agy" and len(lines) >= 2 and lines[-2] == "Resume with -c (or command below):":
+        return parse_resume_hint(lines[-1], agent)
+    return None
+
+
+async def capture_exit(
+    connection: Connection, session: Session, agent: str, allowed: Callable[[], bool]
+) -> Conversation:
+    """Tie output to the foreground shell command, even across alternate-screen switches."""
+    sid = session.session_id
+    async with Transaction(connection):
+        prompt = await async_get_last_prompt(connection, sid)
+        if not prompt or prompt.state != PromptState.RUNNING or not prompt.unique_id:
+            raise LayoutError("Cannot verify the running command. Check Shell Integration.")
+        argv = shlex.split(prompt.command or "")
+        if not argv or os.path.basename(argv[0]) not in (
+            ("agy", "antigravity") if agent == "agy" else ("codex",)
+        ):
+            raise LayoutError("Cannot verify the foreground command. Exit manually.")
+        screen = await session.async_get_screen_contents()
+        lines = [screen.line(i).string.replace("\0", " ") for i in range(screen.number_of_lines)]
+        if not allowed() or not empty_agent_prompt(agent, "\n".join(lines)):
+            raise LayoutError("Agent changed or input is present. Exit manually.")
+        await session.async_send_text("/exit\r", suppress_broadcast=True)
+    for _ in range(40):
+        await asyncio.sleep(0.25)
+        current = await async_get_last_prompt(connection, sid)
+        if current and current.unique_id and current.unique_id != prompt.unique_id:
+            previous = await async_get_prompt_by_id(connection, sid, prompt.unique_id)
+            if previous and previous.state == PromptState.FINISHED:
+                span = previous.output_range
+                # iTerm can include the next prompt in the finished output range.
+                end = min(current.prompt_range.start.y, span.end.y + int(span.end.x > 0))
+                start = max(span.start.y, end - 12)
+                if end > start:
+                    recent = await session.async_get_contents(start, end - start)
+                    output = "".join(
+                        line.string.rstrip("\0") + ("\n" if line.hard_eol else "")
+                        for line in recent
+                    )
+                    hint = exit_hint(output, agent)
+                    if hint and not any(
+                        exit_hint("\n".join(lines[max(0, i - 2) : i]), agent) == hint
+                        for i in range(1, len(lines) + 1)
+                    ):
+                        return hint
+            break
+    raise LayoutError("Exit or resume ID unconfirmed. Check the pane.")
