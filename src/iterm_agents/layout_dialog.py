@@ -403,33 +403,47 @@ LAYOUT_DIALOG_HTML = (
         runLayoutAction('save', {name: name.value.trim(), hints: {}, exit: true},
           async ({layout}) => {
             const missing = [];
+            const warnings = [];
             for (const [index, item] of targets.entries()) {
               const {pane, status} = item;
               layoutStatus('Exiting ' + pane.agent + ' · ' + (index + 1) + ' of ' + targets.length);
               status.textContent = 'Waiting for resume ID…';
               try {
-                await layoutRequest('capture', {layout, pane: pane.id, pid: pane.pid});
-                status.textContent = 'Conversation saved';
+                const result = await layoutRequest('capture', {
+                  layout, pane: pane.id, pid: pane.pid,
+                });
+                status.textContent = result.warning
+                  ? 'Saved · ' + result.warning : 'Saved & exited';
+                if (result.warning) warnings.push(item);
               } catch (error) {
                 status.textContent = error.message;
                 missing.push(item);
               }
             }
-            if (!missing.length) {
-              return finishLayout('Layout saved with ' + targets.length + ' conversations.');
-            }
-            layoutStatus('Layout saved. Check these panes and paste any missing commands.');
+            const saved = targets.length - missing.length;
+            const summary = 'Layout saved · ' + (saved - warnings.length) + ' saved & exited' +
+              (warnings.length ? ' · ' + warnings.length + ' saved only' : '') +
+              (missing.length ? ' · ' + missing.length + ' missing IDs' : '');
+            if (!missing.length && !warnings.length) return finishLayout(summary);
+            layoutStatus(summary);
             name.hidden = true;
             choices.replaceChildren();
-            for (const item of missing) {
-              const {row, check, pane} = item;
+            for (const {row, check} of [...warnings, ...missing]) {
               check.remove();
+              choices.append(row);
+            }
+            if (!missing.length) {
+              layoutActions([]);
+              document.querySelector('#layout-actions button').textContent = 'Done';
+              return;
+            }
+            for (const item of missing) {
+              const {row, pane} = item;
               item.input = document.createElement('input');
               item.input.type = 'text';
               item.input.placeholder = 'Paste resume command';
               item.input.setAttribute('aria-label', 'Resume command for ' + pane.title);
               row.append(item.input);
-              choices.append(row);
             }
             layoutActions([['Save commands', () => {
               const hints = {};

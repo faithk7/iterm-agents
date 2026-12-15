@@ -58,6 +58,7 @@ from iterm_agents.layouts import (
     write_json,
 )
 from iterm_agents.models import AgentInfo, AgentState, AgentType, GitInfo, SessionGroup, SessionRow
+from iterm_agents.processes import codex_session_id
 from iterm_agents.recovery import register_panel, register_reload_menu
 from iterm_agents.screen_signals import (
     cursor_activity_signature,
@@ -1750,9 +1751,12 @@ class AgentMonitorServer:
                 raise LayoutError("Pane moved or closed.")
             if not pane["path"]:
                 raise LayoutError("Working directory unavailable. Left open.")
+            pid = data.get("pid")
+            if type(pid) is not int or pid <= 0:
+                raise LayoutError("Missing agent process.")
             await self._refresh_sessions(force=True)
 
-            def allowed() -> bool:
+            def matches(*, idle: bool) -> bool:
                 return (
                     not self._scan_error
                     and sid in self._window_sessions(window_id)
@@ -1760,24 +1764,42 @@ class AgentMonitorServer:
                         r["id"] == sid
                         and r["window_id"] == window_id
                         and r["agent_type"] == agent
-                        and r["agent_pid"] == data.get("pid")
-                        and r["agent_pid"] > 0
-                        and r["agent_state"] == "idle"
+                        and r["agent_pid"] == pid
+                        and (not idle or r["agent_state"] == "idle")
                         for r in self._scan_cache[1]
                     )
                 )
 
-            if not allowed():
-                raise LayoutError("Agent changed or busy. Left open.")
+            if not matches(idle=False):
+                raise LayoutError("Agent changed. Left open.")
+            presaved: Conversation | None = None
+            if agent == "codex":
+                reference = await asyncio.to_thread(codex_session_id, pid)
+                if reference and matches(idle=False):
+                    presaved = {"agent": "codex", "reference": reference}
+                    pane["conversation"] = presaved
+                    await asyncio.to_thread(save_layout, snapshot)
             try:
-                pane["conversation"] = await asyncio.wait_for(
-                    capture_exit(self.connection, session, agent, allowed), timeout=15
+                if not matches(idle=True):
+                    raise LayoutError("Agent changed or busy. Left open.")
+                captured = await asyncio.wait_for(
+                    capture_exit(
+                        self.connection, session, agent, lambda: matches(idle=True), pid, presaved
+                    ),
+                    timeout=15,
                 )
-            except LayoutError:
-                raise
             except Exception as error:
-                raise LayoutError("Could not confirm exit. Check the pane.") from error
-            await asyncio.to_thread(save_layout, snapshot)
+                reason = (
+                    str(error)
+                    if isinstance(error, LayoutError)
+                    else "Exit unconfirmed. Check the pane."
+                )
+                if presaved:
+                    return {"warning": reason}
+                raise LayoutError(reason) from error
+            if not presaved:
+                pane["conversation"] = captured
+                await asyncio.to_thread(save_layout, snapshot)
             return {}
         if "panes" in data:
             ids = data["panes"]

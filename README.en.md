@@ -107,11 +107,13 @@ what to reopen.
 | **Choose conversations** | Selected Codex, agy, Claude Code, or Devin conversations with detected or pasted resume commands |
 | **Exit & Save…** | The layout and conversations captured when selected idle Codex or agy sessions exit |
 
-**Exit & Save…** shows the agents before you confirm. It saves the layout first,
-then sends `/exit` to each checked agent with a recognized empty prompt. Running
-agents and drafts are skipped. Each captured ID is saved immediately. If a
-capture fails, paste the missing resume command or keep the layout as saved.
-Terminal panes stay open. Automatic capture and launch require iTerm2 Shell Integration.
+**Exit & Save…** saves the layout first. For Codex it checks the foreground
+process's open filenames for a single session ID and saves it before exit.
+It sends `/exit` once to each selected idle agent with a recognized empty prompt.
+If needed, it looks for the resume command in the exit output. The panel reports
+saved conversations and unconfirmed exits separately. Paste a command only for
+a missing ID. Terminal panes stay open. Install iTerm2 Shell Integration for
+automatic launches and reliable command boundaries.
 
 ### Restore a layout, group, or pane
 

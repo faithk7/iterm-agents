@@ -59,3 +59,27 @@ class TestProcessTable:
             run.return_value.stdout = "PID PPID COMMAND\n"
             with pytest.raises(RuntimeError, match="no valid rows"):
                 _ps_process_table()
+
+
+def test_codex_session_id_requires_one_rollout_and_stable_foreground_pid():
+    from iterm_agents.processes import codex_session_id
+
+    reference = "123e4567-e89b-12d3-a456-426614174000"
+    record = f"n/home/user/.codex/sessions/2026/12/14/rollout-2026-12-14T08-00-00-{reference}.jsonl\0"
+    with (
+        patch("iterm_agents.processes.foreground_agent", return_value=100) as fg,
+        patch("iterm_agents.processes.subprocess.run") as run,
+    ):
+        run.return_value.stdout = ("p42\0\nf12\0" + record).encode()
+        assert codex_session_id(42) == reference
+        assert run.call_args.args[0][-2:] == ["-p", "42"]
+        run.return_value.stdout += record.replace("123e", "456a").encode()
+        assert codex_session_id(42) is None
+        run.return_value.stdout = record.replace("sessions", "downloads").encode()
+        assert codex_session_id(42) is None
+        run.return_value.stdout = record.encode()
+        fg.side_effect = [100, 101, None]
+        assert codex_session_id(42) is None
+        run.reset_mock()
+        assert codex_session_id(42) is None
+        run.assert_not_called()

@@ -102,11 +102,14 @@ async def test_layout_picker_in_separate_webview(
             return {"panes": [
                 {**panes[0], "agent": "codex", "pid": 11, "state": "idle"},
                 {**panes[1], "agent": "agy", "pid": 22, "state": "running"},
+                {**panes[0], "id": "saved", "agent": "codex", "pid": 33, "state": "idle"},
             ]}
         if action == "inspect":
             return {"panes": panes}
         if action == "save" and data.get("exit"):
             return {"layout": "fresh"}
+        if action == "capture" and data["pane"] == "saved":
+            return {"warning": "Left open."}
         if action == "capture":
             raise web.HTTPBadRequest(text="Check the pane.")
         if action == "save":
@@ -194,11 +197,13 @@ async function waitFor(condition, message) {
     check(notice === 'Layout saved with 9 tabs and 5 custom groups.', 'tab and group counts');
     openSaveLayout();
     press('Exit & Save…', 'Finding conversations…');
-    await waitFor(() => button('Exit & Save (1)'), 'exit choices');
+    await waitFor(() => button('Exit & Save (2)'), 'exit choices');
     const exits = dialog.querySelectorAll('.layout-choice input[type=checkbox]');
     check(exits[0].checked && exits[1].disabled && !exits[1].checked, 'idle only');
-    press('Exit & Save (1)', 'Saving layout…');
+    press('Exit & Save (2)', 'Saving layout…');
     await waitFor(() => button('Save commands'), 'missing ID');
+    check(dialog.textContent.includes('Saved · Left open.') &&
+      dialog.querySelectorAll('input[type=text]').length === 1, 'saved IDs need no paste');
     dialog.querySelector('input[type=text]').value = 'codex resume demo';
     button('Save commands').click();
     await waitFor(() => !dialog.open, 'manual recovery');
@@ -277,6 +282,7 @@ async function waitFor(condition, message) {
             {"action": "inspect", "window": "w1", "exit": True},
             {"action": "save", "window": "w1", "name": "Review", "exit": True, "hints": {}},
             {"action": "capture", "window": "w1", "layout": "fresh", "pane": "one", "pid": 11},
+            {"action": "capture", "window": "w1", "layout": "fresh", "pane": "saved", "pid": 33},
             {"action": "attach", "window": "w1", "layout": "fresh",
              "hints": {"one": "codex resume demo"}},
         ] if mode == "save" else [

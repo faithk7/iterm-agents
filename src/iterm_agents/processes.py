@@ -10,6 +10,8 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import functools
+import os
+import re
 import subprocess
 import sys
 
@@ -189,3 +191,55 @@ def _ps_process_table() -> dict[int, ProcessInfo]:
     if not table:
         raise RuntimeError("iterm-agents: process scan returned no valid rows")
     return table
+
+
+def foreground_agent(pid: int, agent: str) -> float | None:
+    """Identify a native CLI by its start time, only while it owns its terminal."""
+    if sys.platform != "darwin" or pid <= 0:
+        return None
+    info = _ProcBSDInfo()
+    size = ctypes.sizeof(info)
+    read = _libsystem().proc_pidinfo(pid, _PROC_PIDTBSDINFO, 0, ctypes.byref(info), size)
+    names = {"codex": (b"codex",), "agy": (b"agy", b"antigravity")}
+    if (
+        read != size
+        or info.pid != pid
+        or info.uid != os.getuid()
+        or info.name not in names.get(agent, ())
+        or not info.pgid
+        or info.pgid != info.tpgid
+        or info.tdev == 0xFFFFFFFF
+    ):
+        return None
+    return float(info.start_sec + info.start_usec / 1_000_000)
+
+
+_ROLLOUT = re.compile(
+    rb"n/.*/sessions/\d{4}/\d{2}/\d{2}/rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-"
+    rb"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.jsonl"
+)
+
+
+def codex_session_id(pid: int) -> str | None:
+    """Read only open file names of this Codex PID. Multiple threads are ambiguous."""
+    started = foreground_agent(pid, "codex")
+    if started is None:
+        return None
+    try:
+        listing = subprocess.run(
+            ["/usr/sbin/lsof", "-nP", "-F0n", "-p", str(pid)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=True,
+            timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    ids = {
+        match[1].decode("ascii")
+        for field in listing.stdout.split(b"\0")
+        if (match := _ROLLOUT.fullmatch(field))
+    }
+    if len(ids) == 1 and foreground_agent(pid, "codex") == started:
+        return ids.pop()
+    return None

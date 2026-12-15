@@ -5,7 +5,7 @@ import json
 import shlex
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import ANY, AsyncMock, call
+from unittest.mock import ANY, AsyncMock, Mock, call
 
 import iterm2
 import pytest
@@ -314,7 +314,11 @@ REFERENCE = "123e4567-e89b-12d3-a456-426614174000"
 )
 def test_exit_requires_final_matching_instruction(agent, output):
     assert layouts.exit_hint(output, agent) == {"agent": agent, "reference": REFERENCE}
-    assert layouts.exit_hint(output + "\nnewer output", agent) is None
+    if agent == "agy":
+        assert layouts.exit_hint(output + "\nshell status", agent) == layouts.exit_hint(output, agent)
+        assert layouts.exit_hint(output + "\nagy -r other", agent) is None
+        assert layouts.exit_hint(output + "\n" + output, agent) is None
+    assert layouts.exit_hint(output + "\nnewer output\nmore text", agent) is None
     assert layouts.exit_hint(output, "agy" if agent == "codex" else "codex") is None
     assert layouts.exit_hint(output.replace(REFERENCE, "--last"), agent) is None
 
@@ -323,6 +327,8 @@ async def test_capture_reads_only_finished_command_excluding_shell_prompt(monkey
     from contextlib import nullcontext
 
     monkeypatch.setattr(layouts, "Transaction", lambda _: nullcontext())
+    monkeypatch.setattr(layouts, "foreground_agent", lambda *_: None)
+    monkeypatch.setattr(layouts.os, "getpgid", Mock(side_effect=ProcessLookupError))
     running = SimpleNamespace(state=layouts.PromptState.RUNNING, unique_id="running", command="codex")
     fresh = SimpleNamespace(unique_id="new", prompt_range=iterm2.CoordRange(
         iterm2.Point(0, 9), iterm2.Point(6, 9),
@@ -343,7 +349,7 @@ async def test_capture_reads_only_finished_command_excluding_shell_prompt(monkey
             SimpleNamespace(string=REFERENCE[20:], hard_eol=True),
         ]),
     )
-    result = await layouts.capture_exit(None, session, "codex", lambda: True)
+    result = await layouts.capture_exit(None, session, "codex", lambda: True, 91, None)
     assert result == {"agent": "codex", "reference": REFERENCE}
     session.async_send_text.assert_awaited_once_with("/exit\r", suppress_broadcast=True)
     by_id.assert_awaited_once_with(None, "s", "running")
@@ -351,7 +357,7 @@ async def test_capture_reads_only_finished_command_excluding_shell_prompt(monkey
     lines[0] = "› unsent input"
     monkeypatch.setattr(layouts, "async_get_last_prompt", AsyncMock(return_value=running))
     with pytest.raises(layouts.LayoutError):
-        await layouts.capture_exit(None, session, "codex", lambda: True)
+        await layouts.capture_exit(None, session, "codex", lambda: True, 91, None)
     assert session.async_send_text.await_count == 1
 
 
@@ -446,6 +452,7 @@ async def test_capture_is_incremental_and_refuses_changed_agent(monkeypatch, tmp
     row = {"window_id": "w", "id": "codex", "agent_type": "codex", "agent_pid": 91,
            "agent_state": "idle"}
     server._scan_cache = (1, [row])
+    monkeypatch.setattr("iterm_agents.server.codex_session_id", lambda _: None)
     capture = AsyncMock(return_value={"agent": "codex", "reference": REFERENCE})
     monkeypatch.setattr("iterm_agents.server.capture_exit", capture)
     request = {"layout": "first", "window": "w", "pane": "codex", "pid": 90}
@@ -469,3 +476,47 @@ async def test_capture_is_incremental_and_refuses_changed_agent(monkeypatch, tmp
     assert first["tabs"][1]["root"]["conversation"] is None
     await server._edit_layout("attach", {**request, "hints": {"agy": "agy -r other"}})
     assert layouts.load_history()[1]["tabs"][1]["root"]["conversation"]["reference"] == "other"
+
+    async def failed_exit(*args):
+        assert layouts.load_history()[0]["tabs"][0]["root"]["conversation"] == capture.return_value
+        raise layouts.LayoutError("Agent changed or input is present. Left open.")
+
+    monkeypatch.setattr("iterm_agents.server.codex_session_id", lambda _: REFERENCE)
+    monkeypatch.setattr("iterm_agents.server.capture_exit", failed_exit)
+    result = await server._edit_layout("capture", {**request, "layout": "newer"})
+    assert "Left open" in result["warning"]
+    assert layouts.load_history()[0]["tabs"][0]["root"]["conversation"] == capture.return_value
+
+
+@pytest.mark.parametrize("presaved", [True, False])
+async def test_missing_shell_mark_requires_foreground_agent_and_confirmed_exit(monkeypatch, presaved):
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(layouts, "Transaction", lambda _: nullcontext())
+    monkeypatch.setattr(layouts, "async_get_last_prompt", AsyncMock(return_value=None))
+    monkeypatch.setattr(layouts, "foreground_agent", lambda *_: None)
+    exited = Mock(side_effect=ProcessLookupError)
+    monkeypatch.setattr(layouts.os, "getpgid", exited)
+
+    def screen(*lines):
+        return SimpleNamespace(number_of_lines=len(lines), line=lambda i: SimpleNamespace(
+            string=lines[i], hard_eol=True,
+        ))
+
+    expected = {"agent": "codex", "reference": REFERENCE}
+    session = SimpleNamespace(
+        session_id="s", async_send_text=AsyncMock(),
+        async_get_screen_contents=AsyncMock(side_effect=[
+            screen("› Ask Codex to do anything", "? for shortcuts"),
+            screen("To continue this session, run:", f"codex resume {REFERENCE}", "$ ", *([""] * 30)),
+        ]),
+    )
+    args = (None, session, "codex", lambda: True, 91, expected if presaved else None)
+    with pytest.raises(layouts.LayoutError, match="foreground"):
+        await layouts.capture_exit(*args)
+    session.async_send_text.assert_not_awaited()
+    monkeypatch.setattr(layouts, "foreground_agent", lambda *_: 123)
+    assert await layouts.capture_exit(*args) == expected
+    session.async_send_text.assert_awaited_once_with("/exit\r", suppress_broadcast=True)
+    exited.assert_called_once_with(91)
+    assert session.async_get_screen_contents.await_count == (1 if presaved else 2)

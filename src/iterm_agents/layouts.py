@@ -20,6 +20,7 @@ from iterm2.transaction import Transaction
 from iterm2.util import Size
 from iterm2.window import Window
 
+from iterm_agents.processes import foreground_agent
 from iterm_agents.screen_signals import empty_agent_prompt
 
 
@@ -367,51 +368,99 @@ def exit_hint(output: str, agent: str) -> Conversation | None:
         )
         if match:
             return {"agent": agent, "reference": match[1]}
-    if agent == "agy" and len(lines) >= 2 and lines[-2] == "Resume with -c (or command below):":
-        return parse_resume_hint(lines[-1], agent)
+    if agent == "agy":
+        # A shell hook may print a status line before iTerm marks the next prompt.
+        marker = "Resume with -c (or command below):"
+        if lines.count(marker) == 1 and marker in lines[-3:-1]:
+            commands = [hint for line in lines if (hint := parse_resume_hint(line, agent))]
+            if len(commands) == 1:
+                return parse_resume_hint(lines[lines.index(marker) + 1], agent)
     return None
 
 
+async def finished_hint(
+    connection: Connection, session: Session, agent: str, prompt_id: str, next_line: int
+) -> Conversation | None:
+    previous = await async_get_prompt_by_id(connection, session.session_id, prompt_id)
+    if not previous or previous.state != PromptState.FINISHED:
+        return None
+    span = previous.output_range
+    # iTerm can include the next prompt in the finished output range.
+    end = min(next_line, span.end.y + int(span.end.x > 0))
+    start = max(span.start.y, end - 12)
+    if end <= start:
+        return None
+    recent = await session.async_get_contents(start, end - start)
+    output = "".join(line.string.rstrip("\0") + ("\n" if line.hard_eol else "") for line in recent)
+    return exit_hint(output, agent)
+
+
 async def capture_exit(
-    connection: Connection, session: Session, agent: str, allowed: Callable[[], bool]
+    connection: Connection,
+    session: Session,
+    agent: str,
+    allowed: Callable[[], bool],
+    pid: int,
+    saved: Conversation | None,
 ) -> Conversation:
-    """Tie output to the foreground shell command, even across alternate-screen switches."""
+    """Send /exit once. A missing shell mark is common in full-screen CLIs."""
     sid = session.session_id
+    native = await asyncio.to_thread(foreground_agent, pid, agent)
     async with Transaction(connection):
-        prompt = await async_get_last_prompt(connection, sid)
-        if not prompt or prompt.state != PromptState.RUNNING or not prompt.unique_id:
-            raise LayoutError("Cannot verify the running command. Check Shell Integration.")
-        argv = shlex.split(prompt.command or "")
-        if not argv or os.path.basename(argv[0]) not in (
-            ("agy", "antigravity") if agent == "agy" else ("codex",)
-        ):
-            raise LayoutError("Cannot verify the foreground command. Exit manually.")
+        prompt = None if saved else await async_get_last_prompt(connection, sid)
+        prompt_id = None
+        if prompt and prompt.state == PromptState.RUNNING and prompt.unique_id:
+            executable = (prompt.command or "").strip().split(maxsplit=1)
+            names = ("agy", "antigravity") if agent == "agy" else ("codex",)
+            if executable and os.path.basename(executable[0]) in names:
+                prompt_id = prompt.unique_id
+        if native is None and not prompt_id:
+            raise LayoutError("Cannot verify the foreground agent. Left open.")
         screen = await session.async_get_screen_contents()
         lines = [screen.line(i).string.replace("\0", " ") for i in range(screen.number_of_lines)]
         if not allowed() or not empty_agent_prompt(agent, "\n".join(lines)):
-            raise LayoutError("Agent changed or input is present. Exit manually.")
+            raise LayoutError("Agent changed or input is present. Left open.")
         await session.async_send_text("/exit\r", suppress_broadcast=True)
+
     for _ in range(40):
         await asyncio.sleep(0.25)
-        current = await async_get_last_prompt(connection, sid)
-        if current and current.unique_id and current.unique_id != prompt.unique_id:
-            previous = await async_get_prompt_by_id(connection, sid, prompt.unique_id)
-            if previous and previous.state == PromptState.FINISHED:
-                span = previous.output_range
-                # iTerm can include the next prompt in the finished output range.
-                end = min(current.prompt_range.start.y, span.end.y + int(span.end.x > 0))
-                start = max(span.start.y, end - 12)
-                if end > start:
-                    recent = await session.async_get_contents(start, end - start)
-                    output = "".join(
-                        line.string.rstrip("\0") + ("\n" if line.hard_eol else "")
-                        for line in recent
-                    )
-                    hint = exit_hint(output, agent)
-                    if hint and not any(
-                        exit_hint("\n".join(lines[max(0, i - 2) : i]), agent) == hint
-                        for i in range(1, len(lines) + 1)
-                    ):
-                        return hint
+        try:
+            await asyncio.to_thread(os.getpgid, pid)
+        except ProcessLookupError:
             break
-    raise LayoutError("Exit or resume ID unconfirmed. Check the pane.")
+    else:
+        raise LayoutError("Exit unconfirmed. Check the pane.")
+    if saved:
+        return saved
+
+    # A returned shell can take a moment to draw its prompt after process exit.
+    for _ in range(6):
+        current = await async_get_last_prompt(connection, sid) if prompt_id else None
+        if prompt_id and current and current.unique_id and current.unique_id != prompt_id:
+            hint = await finished_hint(
+                connection, session, agent, prompt_id, current.prompt_range.start.y
+            )
+            if hint and not any(
+                exit_hint("\n".join(lines[max(0, i - 2) : i]), agent) == hint
+                for i in range(1, len(lines) + 1)
+            ):
+                return hint
+            break
+        if not prompt_id or not current:
+            after = await session.async_get_screen_contents()
+            rows = (after.line(i) for i in range(after.number_of_lines))
+            output = "".join(
+                row.string.rstrip("\0") + ("\n" if row.hard_eol else "") for row in rows
+            )
+            tail = output.rstrip().splitlines()[-6:]
+            hints = {
+                hint["reference"]
+                for end in range(1, len(tail) + 1)
+                if (hint := exit_hint("\n".join(tail[max(0, end - 2) : end]), agent))
+            }
+            if len(hints) == 1:
+                reference = hints.pop()
+                if reference not in "".join(line.rstrip() for line in lines):
+                    return {"agent": agent, "reference": reference}
+        await asyncio.sleep(0.25)
+    raise LayoutError("Agent exited. Resume ID unavailable.")

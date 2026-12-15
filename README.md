@@ -82,7 +82,7 @@ curl -fsSL https://raw.githubusercontent.com/faithk7/iterm-agents/main/install.s
 | **Choose conversations** | 根据自动识别或手动粘贴的命令恢复选中的 Codex、agy、Claude Code 或 Devin 对话。 |
 | **Exit & Save…** | 恢复布局和选中的空闲 Codex、agy 退出时保存的对话。 |
 
-选择 **Exit & Save…** 后，先确认要退出的智能体。面板先保存布局，再向输入框为空且可识别的智能体逐个发送 `/exit`，每获取一个对话 ID 就立即保存。正在运行或有草稿的智能体会跳过，终端窗格保持打开。如果未能获取 ID，可以粘贴恢复命令，也可以直接保留已保存的布局。自动获取和恢复对话需要安装 iTerm2 Shell Integration。
+选择 **Exit & Save…** 后，先确认要退出的智能体。面板先保存布局。如果从前台 Codex 进程打开的文件名中识别到唯一的会话 ID，面板会在退出前保存它。面板只向输入框为空且可识别的空闲智能体逐个发送一次 `/exit`，必要时从退出输出中提取恢复命令。终端窗格保持打开。面板会分别显示对话是否已保存、退出是否已确认。仅缺少 ID 的对话需要手动粘贴命令。请安装 iTerm2 Shell Integration，以便自动启动对话并准确识别命令输出范围。
 
 ### 恢复整个布局、分组或单个窗格
 
