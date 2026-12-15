@@ -573,3 +573,17 @@ def test_codex_exit_requires_the_command_in_the_live_composer():
     assert not codex_exit_staged("› /exit\n\nextra text\n\nGPT-6")
     assert not codex_exit_staged("› /exit\nextra text\n\nGPT-6")
     assert not codex_exit_staged("Working (2s • esc to interrupt)\n› /exit\n\nGPT-6")
+
+
+@pytest.mark.parametrize("footer", [
+    "GPT-6 · project\nMain [default]\n← for agents · ? for shortcuts   ⚠ 2 warnings · f2 to view",
+    "GPT-6 · project\n← for agents   ⚠ 2 warnings · f2 to view",
+])
+def test_codex_wrapped_or_narrow_footer(footer):
+    from iterm_agents.screen_signals import empty_agent_prompt, resume_ready
+
+    text = "────\n› Ask Codex to do anything\n────\n" + footer
+    assert empty_agent_prompt("codex", text)
+    assert resume_ready("codex", text)
+    assert not empty_agent_prompt("codex", text.replace("› Ask", "› draft Ask"))
+    assert not empty_agent_prompt("codex", text.replace("anything\n", "anything\nmore text\n"))

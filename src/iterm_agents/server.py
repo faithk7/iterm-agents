@@ -1800,6 +1800,14 @@ class AgentMonitorServer:
             if not presaved:
                 pane["conversation"] = captured
                 await asyncio.to_thread(save_layout, snapshot)
+            if agent == "codex":
+                # A late terminal device reply can land in the shell's editable input.
+                with contextlib.suppress(asyncio.TimeoutError):
+                    text = await asyncio.wait_for(self._screen_text(session), timeout=1)
+                    if text and re.search(r"64;1;2;4;6(?:;[0-9]{1,3})+c[^\n]*$", text.rstrip()):
+                        return {
+                            "warning": "Exited. Check the shell for stray numbers before typing."
+                        }
             return {}
         if "panes" in data:
             ids = data["panes"]

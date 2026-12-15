@@ -422,7 +422,7 @@ LAYOUT_DIALOG_HTML = (
             }
             const saved = targets.length - missing.length;
             const summary = 'Layout saved · ' + (saved - warnings.length) + ' saved & exited' +
-              (warnings.length ? ' · ' + warnings.length + ' saved only' : '') +
+              (warnings.length ? ' · ' + warnings.length + ' saved with warnings' : '') +
               (missing.length ? ' · ' + missing.length + ' missing IDs' : '');
             if (!missing.length && !warnings.length) return finishLayout(summary);
             layoutStatus(summary);

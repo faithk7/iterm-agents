@@ -15,6 +15,7 @@ from typing import TypedDict, TypeGuard, cast
 from iterm2.connection import Connection
 from iterm2.profile import InitialWorkingDirectory, LocalWriteOnlyProfile, Profile
 from iterm2.prompt import PromptState, async_get_last_prompt, async_get_prompt_by_id
+from iterm2.screen import ScreenContents
 from iterm2.session import Session, Splitter
 from iterm2.transaction import Transaction
 from iterm2.util import Size
@@ -356,7 +357,9 @@ def exit_hint(output: str, agent: str) -> Conversation | None:
     if not lines:
         return None
     if agent == "codex":
-        if lines[-1].startswith("Or run codex resume --all and select "):
+        if re.match(r"^Token usage: total=[0-9,]+ input=[0-9,]+ ", lines[-1]):
+            lines.pop()
+        if lines and lines[-1].startswith("Or run codex resume --all and select "):
             lines.pop()
         if not lines:
             return None
@@ -397,6 +400,18 @@ async def finished_hint(
     return exit_hint(output, agent)
 
 
+def _codex_cursor(screen: ScreenContents, *, staged: bool) -> bool:
+    # The cursor is absolute, including scrollback. A slash-menu entry is not input.
+    cursor = screen.cursor_coord
+    row = cursor.y - screen.windowed_coord_range.coordRange.start.y
+    if not 0 <= row < screen.number_of_lines:
+        return False
+    line = screen.line(row).string.replace("\0", " ").rstrip()
+    if staged:
+        return line.lstrip() == "\u203a /exit" and cursor.x == len(line)
+    return line.lstrip().startswith("\u203a") and cursor.x == line.index("\u203a") + 2
+
+
 async def capture_exit(
     connection: Connection,
     session: Session,
@@ -420,7 +435,14 @@ async def capture_exit(
             raise LayoutError("Cannot verify the foreground agent. Left open.")
         screen = await session.async_get_screen_contents()
         lines = [screen.line(i).string.replace("\0", " ") for i in range(screen.number_of_lines)]
-        if not allowed() or not empty_agent_prompt(agent, "\n".join(lines)):
+        before = "\n".join(lines)
+        if agent == "codex" and codex_exit_staged(before):
+            raise LayoutError("Clear the existing /exit in this pane before trying again.")
+        if (
+            not allowed()
+            or not empty_agent_prompt(agent, before)
+            or (agent == "codex" and not _codex_cursor(screen, staged=False))
+        ):
             raise LayoutError("Agent changed or input is present. Left open.")
         await session.async_send_text(
             "/exit" if agent == "codex" else "/exit\r", suppress_broadcast=True
@@ -428,17 +450,26 @@ async def capture_exit(
 
     if agent == "codex":
         # Codex treats Enter in a typing burst as a pasted newline.
-        await asyncio.sleep(0.35)
-        if native is None or await asyncio.to_thread(foreground_agent, pid, agent) != native:
-            raise LayoutError("Agent changed. Enter was not sent.")
-        async with Transaction(connection):
-            screen = await session.async_get_screen_contents()
-            text = "\n".join(
-                screen.line(i).string.replace("\0", " ") for i in range(screen.number_of_lines)
-            )
-            if not allowed() or not codex_exit_staged(text):
-                raise LayoutError("Cannot confirm /exit. Check the input before pressing Enter.")
-            await session.async_send_text("\r", suppress_broadcast=True)
+        for attempt in range(8):
+            await asyncio.sleep(0.35 if attempt == 0 else 0.15)
+            if native is None or await asyncio.to_thread(foreground_agent, pid, agent) != native:
+                raise LayoutError("Agent changed. Enter was not sent.")
+            async with Transaction(connection):
+                screen = await session.async_get_screen_contents()
+                text = "\n".join(
+                    screen.line(i).string.replace("\0", " ") for i in range(screen.number_of_lines)
+                )
+                if not allowed():
+                    raise LayoutError("Pane changed or busy. Enter was not sent.")
+                # Wait only for a stale frame. Never repeat input or submit an edit.
+                if text == before:
+                    continue
+                if not codex_exit_staged(text) or not _codex_cursor(screen, staged=True):
+                    raise LayoutError("Input changed. Check the pane. Enter was not sent.")
+                await session.async_send_text("\r", suppress_broadcast=True)
+                break
+        else:
+            raise LayoutError("Cannot confirm /exit. Check the pane. Enter was not sent.")
 
     for _ in range(40):
         await asyncio.sleep(0.25)

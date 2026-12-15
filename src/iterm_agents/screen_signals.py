@@ -213,6 +213,11 @@ def _codex_resuming(text: str) -> bool:
     return any(line in ("Resuming session…", "Resuming session...") for line in lines[-6:])
 
 
+def _codex_footer(line: str) -> bool:
+    # Narrow panes can replace the shortcuts hint with a warning count.
+    return "? for shortcuts" in line or ("⚠" in line and "f2 to view" in line)
+
+
 def resume_ready(agent: str, text: str) -> bool:
     """A user can start typing or working before the next scan."""
     if screen_shows_active_turn(AgentType(agent), text):
@@ -222,7 +227,7 @@ def resume_ready(agent: str, text: str) -> bool:
     return bool(
         lines
         and (agent != "codex" or not _codex_resuming(text))
-        and "? for shortcuts" in lines[-1]
+        and (_codex_footer(lines[-1]) if agent == "codex" else "? for shortcuts" in lines[-1])
         and any(line.lstrip().startswith(marker) for line in lines[:-1])
     )
 
@@ -230,12 +235,12 @@ def resume_ready(agent: str, text: str) -> bool:
 def codex_exit_staged(text: str) -> bool:
     """Match the actual one-line composer, excluding the slash-command menu."""
     lines = [line.strip() for line in text.rstrip().splitlines()[-4:]]
-    if lines and ("? for shortcuts" in lines[-1] or lines[-1].startswith("⚠")):
-        lines.pop()
     return (
         len(lines) >= 3
-        and lines[-3] == "\u203a /exit"
-        and (not lines[-2] or lines[-2].startswith("──"))
+        and any(
+            lines[i] == "\u203a /exit" and (not lines[i + 1] or lines[i + 1].startswith("──"))
+            for i in range(len(lines) - 2)
+        )
         and not codex_screen_shows_active_turn(text)
     )
 
@@ -253,10 +258,15 @@ def empty_agent_prompt(agent: str, text: str) -> bool:
             and lines[-2].startswith("──")
             and lines[-1].startswith("? for shortcuts")
         )
-    return (
-        agent == "codex"
-        and not _codex_resuming(text)
-        and "? for shortcuts" in lines[-1]
-        and next((line for line in reversed(lines[-4:-1]) if line.startswith("\u203a")), None)
-        in ("\u203a", "\u203a Ask Codex to do anything", "\u203a Ask a follow-up question")
-    )
+    if agent != "codex" or _codex_resuming(text) or not _codex_footer(lines[-1]):
+        return False
+    # The model and branch can occupy separate lines above the last hint.
+    lines = lines[-5:]
+    for i in range(len(lines) - 2, -1, -1):
+        if lines[i].startswith("\u203a"):
+            return lines[i] in (
+                "\u203a",
+                "\u203a Ask Codex to do anything",
+                "\u203a Ask a follow-up question",
+            ) and (i >= len(lines) - 3 or not lines[i + 1] or lines[i + 1].startswith("──"))
+    return False

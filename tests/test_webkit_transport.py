@@ -202,6 +202,7 @@ async function waitFor(condition, message) {
     check(exits[0].checked && exits[1].disabled && !exits[1].checked, 'idle only');
     press('Exit & Save (2)', 'Saving layout…');
     await waitFor(() => button('Save commands'), 'missing ID');
+    check(statusText().includes('1 saved with warnings'), 'saved warning count');
     check(dialog.textContent.includes('Saved · Left open.') &&
       dialog.querySelectorAll('input[type=text]').length === 1, 'saved IDs need no paste');
     dialog.querySelector('input[type=text]').value = 'codex resume demo';
