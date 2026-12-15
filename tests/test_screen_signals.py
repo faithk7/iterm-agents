@@ -548,3 +548,28 @@ def test_empty_prompt_requires_live_footer_and_no_draft(agent, screen):
     assert not empty_agent_prompt(agent, screen.replace("? for shortcuts", "esc to cancel"))
     assert not empty_agent_prompt(agent, screen.replace("> ", "> draft").replace("› ", "› draft"))
     assert not empty_agent_prompt(agent, screen + "\n$ ")
+
+
+def test_resume_waits_for_codex_to_finish_loading():
+    from iterm_agents.screen_signals import empty_agent_prompt, resume_ready
+
+    composer = "› Ask Codex to do anything\n\n? for shortcuts"
+    loading = "Resuming session…" + "\n" * 20 + composer
+    assert not resume_ready("codex", loading)
+    assert not empty_agent_prompt("codex", loading)
+    assert resume_ready("codex", composer)
+    assert resume_ready("codex", "› draft\nGPT-6\n← for agents · ? for shortcuts   ⚠ 2 warnings")
+    assert resume_ready("codex", "Working (1s • esc to interrupt)\n›")
+    assert not resume_ready("codex", "› draft\n$ ")
+    assert resume_ready("agy", "────\n> draft\n────\n? for shortcuts")
+
+
+def test_codex_exit_requires_the_command_in_the_live_composer():
+    from iterm_agents.screen_signals import codex_exit_staged, empty_agent_prompt
+
+    assert not empty_agent_prompt("codex", "› /exit\n\nGPT-6\n? for shortcuts")
+    assert codex_exit_staged("› /exit\n\nGPT-6\n⚠ 2 warnings · f2 to view")
+    assert not codex_exit_staged("› /exit  exit Codex\n\nGPT-6")
+    assert not codex_exit_staged("› /exit\n\nextra text\n\nGPT-6")
+    assert not codex_exit_staged("› /exit\nextra text\n\nGPT-6")
+    assert not codex_exit_staged("Working (2s • esc to interrupt)\n› /exit\n\nGPT-6")

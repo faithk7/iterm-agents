@@ -207,8 +207,41 @@ def _cursor_footer_lines(screen_text: str) -> list[str]:
     return [line.strip() for line in lines[start:] if line.strip()]
 
 
+def _codex_resuming(text: str) -> bool:
+    # Codex paints the composer before restoring the conversation.
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    return any(line in ("Resuming session…", "Resuming session...") for line in lines[-6:])
+
+
+def resume_ready(agent: str, text: str) -> bool:
+    """A user can start typing or working before the next scan."""
+    if screen_shows_active_turn(AgentType(agent), text):
+        return True
+    lines = text.rstrip().splitlines()[-8:]
+    marker = "\u203a" if agent == "codex" else ">"
+    return bool(
+        lines
+        and (agent != "codex" or not _codex_resuming(text))
+        and "? for shortcuts" in lines[-1]
+        and any(line.lstrip().startswith(marker) for line in lines[:-1])
+    )
+
+
+def codex_exit_staged(text: str) -> bool:
+    """Match the actual one-line composer, excluding the slash-command menu."""
+    lines = [line.strip() for line in text.rstrip().splitlines()[-4:]]
+    if lines and ("? for shortcuts" in lines[-1] or lines[-1].startswith("⚠")):
+        lines.pop()
+    return (
+        len(lines) >= 3
+        and lines[-3] == "\u203a /exit"
+        and (not lines[-2] or lines[-2].startswith("──"))
+        and not codex_screen_shows_active_turn(text)
+    )
+
+
 def empty_agent_prompt(agent: str, text: str) -> bool:
-    """Require the live, empty composer before sending /exit or advancing a launch."""
+    """Require the live, empty composer before sending /exit."""
     lines = [line.strip() for line in text.rstrip().splitlines()[-6:]]
     if not lines or screen_shows_active_turn(AgentType(agent), text):
         return False
@@ -222,6 +255,7 @@ def empty_agent_prompt(agent: str, text: str) -> bool:
         )
     return (
         agent == "codex"
+        and not _codex_resuming(text)
         and "? for shortcuts" in lines[-1]
         and next((line for line in reversed(lines[-4:-1]) if line.startswith("\u203a")), None)
         in ("\u203a", "\u203a Ask Codex to do anything", "\u203a Ask a follow-up question")

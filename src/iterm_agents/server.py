@@ -58,12 +58,12 @@ from iterm_agents.layouts import (
     write_json,
 )
 from iterm_agents.models import AgentInfo, AgentState, AgentType, GitInfo, SessionGroup, SessionRow
-from iterm_agents.processes import codex_session_id
+from iterm_agents.processes import codex_session_id, foreground_arguments
 from iterm_agents.recovery import register_panel, register_reload_menu
 from iterm_agents.screen_signals import (
     cursor_activity_signature,
     cursor_turn_is_live,
-    empty_agent_prompt,
+    resume_ready,
     screen_shows_active_turn,
 )
 from iterm_agents.session_state import SessionStateTracker
@@ -1875,6 +1875,7 @@ class AgentMonitorServer:
         self, session: iterm2.session.Session, conversation: Conversation, queue: ResumeQueue
     ) -> None:
         agent = conversation["agent"]
+        expected = shlex.split(resume_command(conversation))
         sent = time.monotonic()
         while True:
             await asyncio.sleep(0.5)
@@ -1884,24 +1885,31 @@ class AgentMonitorServer:
             observed, rows = self._scan_cache
             if self._scan_error or observed <= sent:
                 continue
-            if any(
-                r["id"] == session.session_id
-                and r["window_id"] == queue.window
-                and r["agent_type"] == agent
-                and r["agent_pid"] > 0
-                for r in rows
-            ):
-                if agent not in ("codex", "agy"):
-                    return
+            pid = next(
+                (
+                    r["agent_pid"]
+                    for r in rows
+                    if r["id"] == session.session_id
+                    and r["window_id"] == queue.window
+                    and r["agent_type"] == agent
+                ),
+                0,
+            )
+            if pid <= 0:
+                continue
+            if agent not in ("codex", "agy"):
+                return
+            args = await asyncio.to_thread(foreground_arguments, pid, agent)
+            if args is None:
                 prompt = await async_get_last_prompt(self.connection, session.session_id)
-                if (
-                    prompt
-                    and prompt.state == PromptState.RUNNING
-                    and shlex.split(prompt.command or "")
-                    == shlex.split(resume_command(conversation))
-                    and empty_agent_prompt(agent, await self._screen_text(session) or "")
-                ):
-                    return
+                if not prompt or prompt.state != PromptState.RUNNING:
+                    continue
+                if shlex.split(prompt.command or "") != expected:
+                    continue
+            elif args != expected[1:]:
+                continue
+            if resume_ready(agent, await self._screen_text(session) or ""):
+                return
 
     async def _run_resumes(
         self, queue: ResumeQueue, steps: list[tuple[iterm2.session.Session, Pane]]

@@ -89,22 +89,41 @@ def _libsystem() -> ctypes.CDLL:
     return libc
 
 
-def _parse_procargs(raw: bytes) -> str | None:
-    """Join KERN_PROCARGS2 argv like `ps -o command`, leaving out the environment.
+def _parse_procargs(raw: bytes) -> list[str]:
+    """Read KERN_PROCARGS2 argv without including the environment.
 
     Layout: argc, the executable path, NUL padding, argc NUL-terminated args,
     then environment strings.
     """
     if len(raw) < 4:
-        return None
+        return []
     argc = int.from_bytes(raw[:4], sys.byteorder)
     start = raw.find(b"\0", 4)
     if start < 0:
-        return None
+        return []
     while start < len(raw) and raw[start] == 0:
         start += 1
     args = raw[start:].split(b"\0", argc)[:argc]
-    return " ".join(arg.decode(errors="replace") for arg in args) or None
+    return [arg.decode(errors="replace") for arg in args]
+
+
+def _read_argv(pid: int, buffer: ctypes.Array[ctypes.c_char]) -> list[str]:
+    mib = (ctypes.c_int * 3)(_CTL_KERN, _KERN_PROCARGS2, pid)
+    size = ctypes.c_size_t(ctypes.sizeof(buffer))
+    if _libsystem().sysctl(mib, 3, buffer, ctypes.byref(size), None, 0):
+        return []
+    return _parse_procargs(ctypes.string_at(buffer, size.value))
+
+
+def foreground_arguments(pid: int, agent: str) -> list[str] | None:
+    """Check the launch arguments even when the CLI hides iTerm's prompt marks."""
+    started = foreground_agent(pid, agent)
+    if started is None:
+        return None
+    argv = _read_argv(pid, ctypes.create_string_buffer(os.sysconf("SC_ARG_MAX")))
+    if argv and foreground_agent(pid, agent) == started:
+        return argv[1:]
+    return None
 
 
 def _libproc_process_table(session_pids: set[int] | None) -> dict[int, ProcessInfo]:
@@ -153,10 +172,7 @@ def _libproc_process_table(session_pids: set[int] | None) -> dict[int, ProcessIn
     for pid, (ppid, name) in rows.items():
         command = None
         if pid in wanted:
-            mib = (ctypes.c_int * 3)(_CTL_KERN, _KERN_PROCARGS2, pid)
-            size = ctypes.c_size_t(argmax.value)
-            if libc.sysctl(mib, 3, buffer, ctypes.byref(size), None, 0) == 0:
-                command = _parse_procargs(ctypes.string_at(buffer, size.value))
+            command = " ".join(_read_argv(pid, buffer))
         table[pid] = ProcessInfo(pid=pid, ppid=ppid, command=command or name)
     return table
 

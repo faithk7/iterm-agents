@@ -23,7 +23,7 @@ class TestProcessTable:
         raw = (3).to_bytes(
             4, sys.byteorder
         ) + b"/opt/node\0\0\0\0node\0\0index.js\0CURSOR=/cursor-agent/\0"
-        assert _parse_procargs(raw) == "node  index.js"
+        assert _parse_procargs(raw) == ["node", "", "index.js"]
 
     @pytest.mark.skipif(sys.platform != "darwin", reason="libproc is macOS-only")
     def test_libproc_matches_ps_for_session_processes(self) -> None:
@@ -83,3 +83,14 @@ def test_codex_session_id_requires_one_rollout_and_stable_foreground_pid():
         run.reset_mock()
         assert codex_session_id(42) is None
         run.assert_not_called()
+
+
+def test_foreground_arguments_require_the_same_process():
+    from iterm_agents.processes import foreground_arguments
+
+    with (
+        patch("iterm_agents.processes.foreground_agent", side_effect=[10, 10, 10, 11]),
+        patch("iterm_agents.processes._read_argv", return_value=["codex", "resume", "two words"]),
+    ):
+        assert foreground_arguments(42, "codex") == ["resume", "two words"]
+        assert foreground_arguments(42, "codex") is None

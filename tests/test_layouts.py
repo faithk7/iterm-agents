@@ -307,6 +307,7 @@ REFERENCE = "123e4567-e89b-12d3-a456-426614174000"
     ("agent", "output"),
     [
         ("codex", f"To continue this session, run codex resume {REFERENCE}"),
+        ("codex", f"Disconnected. No turn is running.\nTo reconnect, run:\ncodex resume {REFERENCE}"),
         ("codex", f"To continue this session, run:\n  codex resume {REFERENCE}\n"
                   "Or run codex resume --all and select my-thread."),
         ("agy", f"Resume with -c (or command below):\nagy --conversation={REFERENCE}"),
@@ -327,7 +328,7 @@ async def test_capture_reads_only_finished_command_excluding_shell_prompt(monkey
     from contextlib import nullcontext
 
     monkeypatch.setattr(layouts, "Transaction", lambda _: nullcontext())
-    monkeypatch.setattr(layouts, "foreground_agent", lambda *_: None)
+    monkeypatch.setattr(layouts, "foreground_agent", lambda *_: 123)
     monkeypatch.setattr(layouts.os, "getpgid", Mock(side_effect=ProcessLookupError))
     running = SimpleNamespace(state=layouts.PromptState.RUNNING, unique_id="running", command="codex")
     fresh = SimpleNamespace(unique_id="new", prompt_range=iterm2.CoordRange(
@@ -341,8 +342,10 @@ async def test_capture_reads_only_finished_command_excluding_shell_prompt(monkey
     monkeypatch.setattr(layouts, "async_get_prompt_by_id", by_id)
     lines = ["› Ask Codex to do anything", "GPT-6", "? for shortcuts"]
     screen = SimpleNamespace(number_of_lines=3, line=lambda i: SimpleNamespace(string=lines[i]))
+    staged = ["› /exit  exit Codex", "", "› /exit", "", "GPT-6 · project"]
+    edited = SimpleNamespace(number_of_lines=len(staged), line=lambda i: SimpleNamespace(string=staged[i]))
     session = SimpleNamespace(
-        session_id="s", async_get_screen_contents=AsyncMock(return_value=screen),
+        session_id="s", async_get_screen_contents=AsyncMock(side_effect=[screen, edited, screen]),
         async_send_text=AsyncMock(), async_get_contents=AsyncMock(return_value=[
             SimpleNamespace(string="To continue this session, run:", hard_eol=True),
             SimpleNamespace(string="  codex resume " + REFERENCE[:20], hard_eol=False),
@@ -351,14 +354,16 @@ async def test_capture_reads_only_finished_command_excluding_shell_prompt(monkey
     )
     result = await layouts.capture_exit(None, session, "codex", lambda: True, 91, None)
     assert result == {"agent": "codex", "reference": REFERENCE}
-    session.async_send_text.assert_awaited_once_with("/exit\r", suppress_broadcast=True)
+    assert session.async_send_text.await_args_list == [
+        call("/exit", suppress_broadcast=True), call("\r", suppress_broadcast=True),
+    ]
     by_id.assert_awaited_once_with(None, "s", "running")
     session.async_get_contents.assert_awaited_once_with(6, 3)
     lines[0] = "› unsent input"
     monkeypatch.setattr(layouts, "async_get_last_prompt", AsyncMock(return_value=running))
     with pytest.raises(layouts.LayoutError):
         await layouts.capture_exit(None, session, "codex", lambda: True, 91, None)
-    assert session.async_send_text.await_count == 1
+    assert session.async_send_text.await_count == 2
 
 
 async def test_resume_rechecks_prompt_before_sending(monkeypatch, tmp_path):
@@ -424,6 +429,7 @@ async def test_ready_requires_fresh_target_and_exact_command(monkeypatch):
         server._scan_cache = (time.monotonic(), [row])
     server._refresh_sessions = AsyncMock(side_effect=scan)
     server._screen_text = AsyncMock(side_effect=["Loading…", "› Ask Codex to do anything\n? for shortcuts"])
+    monkeypatch.setattr("iterm_agents.server.foreground_arguments", lambda *_: None)
     prompts = AsyncMock(side_effect=[
         SimpleNamespace(state=layouts.PromptState.RUNNING, command=f"codex resume {ref}")
         for ref in ["wrong", REFERENCE, REFERENCE]
@@ -508,6 +514,7 @@ async def test_missing_shell_mark_requires_foreground_agent_and_confirmed_exit(m
         session_id="s", async_send_text=AsyncMock(),
         async_get_screen_contents=AsyncMock(side_effect=[
             screen("› Ask Codex to do anything", "? for shortcuts"),
+            screen("› /exit  exit Codex", "", "› /exit", "", "GPT-6 · project"),
             screen("To continue this session, run:", f"codex resume {REFERENCE}", "$ ", *([""] * 30)),
         ]),
     )
@@ -517,6 +524,61 @@ async def test_missing_shell_mark_requires_foreground_agent_and_confirmed_exit(m
     session.async_send_text.assert_not_awaited()
     monkeypatch.setattr(layouts, "foreground_agent", lambda *_: 123)
     assert await layouts.capture_exit(*args) == expected
-    session.async_send_text.assert_awaited_once_with("/exit\r", suppress_broadcast=True)
+    assert session.async_send_text.await_args_list == [
+        call("/exit", suppress_broadcast=True), call("\r", suppress_broadcast=True),
+    ]
     exited.assert_called_once_with(91)
-    assert session.async_get_screen_contents.await_count == (1 if presaved else 2)
+    assert session.async_get_screen_contents.await_count == (2 if presaved else 3)
+
+
+async def test_resume_with_no_shell_mark_checks_foreground_id_and_composer(monkeypatch):
+    import time
+    from iterm_agents.server import ResumeQueue
+
+    server = AgentMonitorServer(connection=None)
+    queue = ResumeQueue("w", 1)
+    row = {"id": "s", "agent_type": "codex", "window_id": "w", "agent_pid": 91}
+    async def scan():
+        server._scan_cache = (time.monotonic(), [row])
+    server._refresh_sessions = scan
+    server._screen_text = AsyncMock(return_value=(
+        "› Ask Codex to do anything\n──────\nGPT-6.2 · project\n← for agents · ? for shortcuts"
+    ))
+    monkeypatch.setattr("iterm_agents.server.async_get_last_prompt", AsyncMock(return_value=None))
+    args = Mock(side_effect=[["resume", "wrong"], ["resume", REFERENCE]])
+    monkeypatch.setattr("iterm_agents.server.foreground_arguments", args)
+    await asyncio.wait_for(server._wait_ready(
+        SimpleNamespace(session_id="s"), {"agent": "codex", "reference": REFERENCE}, queue,
+    ), 2.5)
+    assert args.call_args_list == [call(91, "codex"), call(91, "codex")]
+
+
+@pytest.mark.parametrize("changed", [None, "draft", "process", "pane"])
+async def test_codex_exit_separates_enter_and_rechecks_input(monkeypatch, changed):
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(layouts, "Transaction", lambda _: nullcontext())
+    starts = [123, 456 if changed == "process" else 123]
+    monkeypatch.setattr(layouts, "foreground_agent", Mock(side_effect=starts))
+    monkeypatch.setattr(layouts.os, "getpgid", Mock(side_effect=ProcessLookupError))
+    def screen(*lines):
+        return SimpleNamespace(number_of_lines=len(lines), line=lambda i: SimpleNamespace(string=lines[i]))
+    before = screen("› Ask Codex to do anything", "────", "GPT-6 · project", "? for shortcuts")
+    typed = screen("› /exit  exit Codex", "────", "› /exit draft" if changed == "draft" else "› /exit",
+                   "────", "GPT-6 · project")
+    session = SimpleNamespace(
+        session_id="s", async_send_text=AsyncMock(),
+        async_get_screen_contents=AsyncMock(side_effect=[before, typed]),
+    )
+    saved = {"agent": "codex", "reference": REFERENCE}
+    allowed = Mock(side_effect=[True, changed != "pane"])
+    action = layouts.capture_exit(None, session, "codex", allowed, 91, saved)
+    if changed:
+        with pytest.raises(layouts.LayoutError):
+            await action
+    else:
+        assert await action == saved
+    expected = [call("/exit", suppress_broadcast=True)]
+    if not changed:
+        expected.append(call("\r", suppress_broadcast=True))
+    assert session.async_send_text.await_args_list == expected

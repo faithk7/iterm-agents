@@ -21,7 +21,7 @@ from iterm2.util import Size
 from iterm2.window import Window
 
 from iterm_agents.processes import foreground_agent
-from iterm_agents.screen_signals import empty_agent_prompt
+from iterm_agents.screen_signals import codex_exit_staged, empty_agent_prompt
 
 
 class LayoutError(ValueError):
@@ -361,10 +361,12 @@ def exit_hint(output: str, agent: str) -> Conversation | None:
         if not lines:
             return None
         command = lines[-1]
-        if len(lines) > 1 and lines[-2] == "To continue this session, run:":
+        if len(lines) > 1 and lines[-2] in ("To continue this session, run:", "To reconnect, run:"):
             command = lines[-2] + " " + command
         match = re.fullmatch(
-            rf"To continue this session, run:? +codex resume ({_UUID})", command, re.IGNORECASE
+            rf"To (?:continue this session|reconnect), run:? +codex resume ({_UUID})",
+            command,
+            re.IGNORECASE,
         )
         if match:
             return {"agent": agent, "reference": match[1]}
@@ -414,13 +416,29 @@ async def capture_exit(
             names = ("agy", "antigravity") if agent == "agy" else ("codex",)
             if executable and os.path.basename(executable[0]) in names:
                 prompt_id = prompt.unique_id
-        if native is None and not prompt_id:
+        if native is None and (agent == "codex" or not prompt_id):
             raise LayoutError("Cannot verify the foreground agent. Left open.")
         screen = await session.async_get_screen_contents()
         lines = [screen.line(i).string.replace("\0", " ") for i in range(screen.number_of_lines)]
         if not allowed() or not empty_agent_prompt(agent, "\n".join(lines)):
             raise LayoutError("Agent changed or input is present. Left open.")
-        await session.async_send_text("/exit\r", suppress_broadcast=True)
+        await session.async_send_text(
+            "/exit" if agent == "codex" else "/exit\r", suppress_broadcast=True
+        )
+
+    if agent == "codex":
+        # Codex treats Enter in a typing burst as a pasted newline.
+        await asyncio.sleep(0.35)
+        if native is None or await asyncio.to_thread(foreground_agent, pid, agent) != native:
+            raise LayoutError("Agent changed. Enter was not sent.")
+        async with Transaction(connection):
+            screen = await session.async_get_screen_contents()
+            text = "\n".join(
+                screen.line(i).string.replace("\0", " ") for i in range(screen.number_of_lines)
+            )
+            if not allowed() or not codex_exit_staged(text):
+                raise LayoutError("Cannot confirm /exit. Check the input before pressing Enter.")
+            await session.async_send_text("\r", suppress_broadcast=True)
 
     for _ in range(40):
         await asyncio.sleep(0.25)
