@@ -425,7 +425,9 @@ LAYOUT_DIALOG_HTML = (
               (warnings.length ? ' · ' + warnings.length + ' saved with warnings' : '') +
               (missing.length ? ' · ' + missing.length + ' missing IDs' : '');
             if (!missing.length && !warnings.length) return finishLayout(summary);
-            layoutStatus(summary);
+            description.textContent = missing.length
+              ? 'Leave a field blank to restore that pane as a shell.' : '';
+            layoutStatus(summary + (missing.length ? '. ' + description.textContent : ''));
             name.hidden = true;
             choices.replaceChildren();
             for (const {row, check} of [...warnings, ...missing]) {
@@ -441,19 +443,16 @@ LAYOUT_DIALOG_HTML = (
               const {row, pane} = item;
               item.input = document.createElement('input');
               item.input.type = 'text';
-              item.input.placeholder = 'Paste resume command';
-              item.input.setAttribute('aria-label', 'Resume command for ' + pane.title);
+              item.input.placeholder = 'Paste resume command (optional)';
+              item.input.setAttribute('aria-label', 'Optional resume command for ' + pane.title);
               row.append(item.input);
             }
-            layoutActions([['Save commands', () => {
+            layoutActions([['Save layout', () => {
               const hints = {};
               for (const {pane, input} of missing) {
                 if (input.value.trim()) hints[pane.id] = input.value.trim();
               }
-              if (!Object.keys(hints).length) {
-                missing[0].input.focus();
-                return;
-              }
+              if (!Object.keys(hints).length) return finishLayout(summary);
               runLayoutAction('attach', {layout, hints},
                 () => finishLayout('Layout and supplied commands saved.'));
             }]]);

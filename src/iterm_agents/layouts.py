@@ -72,6 +72,7 @@ class Layout(TypedDict):
 
 _RESUME = {"devin": "-r", "codex": "resume", "claude": "--resume", "agy": "--conversation"}
 _UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+_SESSION_ID = re.compile(rf"Session ID:\s*({_UUID})", re.IGNORECASE)
 
 
 def resume_command(conversation: Conversation) -> str:
@@ -94,9 +95,7 @@ def parse_resume_hint(hint: str, agent: str = "") -> Conversation | None:
     """Extract a conversation reference from one CLI hint or a pasted command."""
     line = hint.strip(" \t│┃║╭╮╰╯")
     line = re.sub(r"^(?:To continue this session, run:?|Resume this session with:)\s+", "", line)
-    if agent in ("codex", "claude") and (
-        match := re.fullmatch(rf"Session ID:\s*({_UUID})", line, re.IGNORECASE)
-    ):
+    if agent in ("codex", "claude") and (match := _SESSION_ID.fullmatch(line)):
         return {"agent": agent, "reference": match[1]}
     line = re.split(r"\s+resumes this session\b", line, maxsplit=1)[0]
     if len(line) > 256 or not line.isprintable():
@@ -364,6 +363,8 @@ def exit_hint(output: str, agent: str) -> Conversation | None:
         if not lines:
             return None
         command = lines[-1]
+        if match := _SESSION_ID.fullmatch(command):
+            return {"agent": agent, "reference": match[1]}
         if len(lines) > 1 and lines[-2] in ("To continue this session, run:", "To reconnect, run:"):
             command = lines[-2] + " " + command
         match = re.fullmatch(
@@ -383,6 +384,14 @@ def exit_hint(output: str, agent: str) -> Conversation | None:
     return None
 
 
+def _exit_references(lines: list[str], agent: str) -> set[str]:
+    return {
+        hint["reference"]
+        for end in range(1, len(lines) + 1)
+        if (hint := exit_hint("\n".join(lines[max(0, end - 2) : end]), agent))
+    }
+
+
 async def finished_hint(
     connection: Connection, session: Session, agent: str, prompt_id: str, next_line: int
 ) -> Conversation | None:
@@ -397,7 +406,10 @@ async def finished_hint(
         return None
     recent = await session.async_get_contents(start, end - start)
     output = "".join(line.string.rstrip("\0") + ("\n" if line.hard_eol else "") for line in recent)
-    return exit_hint(output, agent)
+    hint = exit_hint(output, agent)
+    if hint and agent == "codex" and len(_exit_references(output.splitlines(), agent)) > 1:
+        return None
+    return hint
 
 
 def _codex_cursor(screen: ScreenContents, *, staged: bool) -> bool:
@@ -483,16 +495,15 @@ async def capture_exit(
         return saved
 
     # A returned shell can take a moment to draw its prompt after process exit.
+    previous_text = "".join(line.rstrip() for line in lines)
     for _ in range(6):
         current = await async_get_last_prompt(connection, sid) if prompt_id else None
         if prompt_id and current and current.unique_id and current.unique_id != prompt_id:
             hint = await finished_hint(
                 connection, session, agent, prompt_id, current.prompt_range.start.y
             )
-            if hint and not any(
-                exit_hint("\n".join(lines[max(0, i - 2) : i]), agent) == hint
-                for i in range(1, len(lines) + 1)
-            ):
+            previous = previous_text if agent == "codex" else _exit_references(lines, agent)
+            if hint and hint["reference"] not in previous:
                 return hint
             break
         if not prompt_id or not current:
@@ -502,14 +513,10 @@ async def capture_exit(
                 row.string.rstrip("\0") + ("\n" if row.hard_eol else "") for row in rows
             )
             tail = output.rstrip().splitlines()[-6:]
-            hints = {
-                hint["reference"]
-                for end in range(1, len(tail) + 1)
-                if (hint := exit_hint("\n".join(tail[max(0, end - 2) : end]), agent))
-            }
+            hints = _exit_references(tail, agent)
             if len(hints) == 1:
                 reference = hints.pop()
-                if reference not in "".join(line.rstrip() for line in lines):
+                if reference not in previous_text:
                     return {"agent": agent, "reference": reference}
         await asyncio.sleep(0.25)
     raise LayoutError("Agent exited. Resume ID unavailable.")

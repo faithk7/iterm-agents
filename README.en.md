@@ -113,9 +113,11 @@ It sends `/exit` once to each selected idle agent with a recognized empty prompt
 For Codex, it checks that the same process is still running and the input contains
 only `/exit` before pressing Enter. If an earlier attempt left `/exit` in the
 input, clear it before trying again.
-If needed, it looks for the resume command in the exit output. The panel reports
-saved conversations and unconfirmed exits separately. Paste a command only for
-a missing ID. Terminal panes stay open. Install iTerm2 Shell Integration for
+If needed, it reads the resume command or a Codex `Session ID: <uuid>` line from
+the exit output. The panel reports saved conversations and unconfirmed exits
+separately. For missing IDs, paste any available commands and click **Save layout**.
+You can leave any or all fields blank. Those panes reopen as shells in their
+saved directories. Terminal panes stay open. Install iTerm2 Shell Integration for
 automatic launches and reliable command boundaries.
 
 ### Restore a layout, group, or pane

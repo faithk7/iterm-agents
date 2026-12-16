@@ -83,7 +83,8 @@ int main(int argc, char **argv) {
 
 @pytest.mark.parametrize(
     ("mode", "selection"),
-    [("save", ""), ("resume", "one"), ("resume", "all"), ("resume", "group"), ("resume", "shells")],
+    [("save", "partial"), ("save", "blank"), ("resume", "one"), ("resume", "all"),
+     ("resume", "group"), ("resume", "shells")],
 )
 async def test_layout_picker_in_separate_webview(
     webkit_probe: Path, mode: str, selection: str,
@@ -103,6 +104,7 @@ async def test_layout_picker_in_separate_webview(
                 {**panes[0], "agent": "codex", "pid": 11, "state": "idle"},
                 {**panes[1], "agent": "agy", "pid": 22, "state": "running"},
                 {**panes[0], "id": "saved", "agent": "codex", "pid": 33, "state": "idle"},
+                {**panes[1], "id": "empty", "agent": "codex", "pid": 44, "state": "idle"},
             ]}
         if action == "inspect":
             return {"panes": panes}
@@ -197,16 +199,20 @@ async function waitFor(condition, message) {
     check(notice === 'Layout saved with 9 tabs and 5 custom groups.', 'tab and group counts');
     openSaveLayout();
     press('Exit & Save…', 'Finding conversations…');
-    await waitFor(() => button('Exit & Save (2)'), 'exit choices');
+    await waitFor(() => button('Exit & Save (3)'), 'exit choices');
     const exits = dialog.querySelectorAll('.layout-choice input[type=checkbox]');
     check(exits[0].checked && exits[1].disabled && !exits[1].checked, 'idle only');
-    press('Exit & Save (2)', 'Saving layout…');
-    await waitFor(() => button('Save commands'), 'missing ID');
+    press('Exit & Save (3)', 'Saving layout…');
+    await waitFor(() => button('Save layout'), 'missing ID');
     check(statusText().includes('1 saved with warnings'), 'saved warning count');
+    const fields = dialog.querySelectorAll('input[type=text]');
     check(dialog.textContent.includes('Saved · Left open.') &&
-      dialog.querySelectorAll('input[type=text]').length === 1, 'saved IDs need no paste');
-    dialog.querySelector('input[type=text]').value = 'codex resume demo';
-    button('Save commands').click();
+      fields.length === 2, 'saved IDs need no paste');
+    check(fields[0].placeholder.includes('optional') && statusText().includes('shell'),
+      'explain optional commands');
+    if (params.get('selection') === 'partial') fields[0].value = 'codex resume demo';
+    fields[1].value = '   ';
+    button('Save layout').click();
     await waitFor(() => !dialog.open, 'manual recovery');
   } else {
     check(statusText() === 'Loading saved layout…', 'Resume is visible while loading');
@@ -284,9 +290,11 @@ async function waitFor(condition, message) {
             {"action": "save", "window": "w1", "name": "Review", "exit": True, "hints": {}},
             {"action": "capture", "window": "w1", "layout": "fresh", "pane": "one", "pid": 11},
             {"action": "capture", "window": "w1", "layout": "fresh", "pane": "saved", "pid": 33},
+            {"action": "capture", "window": "w1", "layout": "fresh", "pane": "empty", "pid": 44},
+        ] + ([
             {"action": "attach", "window": "w1", "layout": "fresh",
              "hints": {"one": "codex resume demo"}},
-        ] if mode == "save" else [
+        ] if selection == "partial" else []) if mode == "save" else [
             {"action": "load", "window": "w1"},
             {
                 "action": "restore", "window": "w1",

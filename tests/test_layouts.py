@@ -307,6 +307,7 @@ REFERENCE = "123e4567-e89b-12d3-a456-426614174000"
     ("agent", "output"),
     [
         ("codex", f"To continue this session, run codex resume {REFERENCE}"),
+        ("codex", f"Session ID: {REFERENCE}"),
         ("codex", f"Disconnected. No turn is running.\nTo reconnect, run:\ncodex resume {REFERENCE}"),
         ("codex", f"To continue this session, run:\n  codex resume {REFERENCE}\n"
                   "Or run codex resume --all and select my-thread."),
@@ -339,7 +340,15 @@ def _screen(*lines, cursor=None):
     )
 
 
-async def test_capture_reads_only_finished_command_excluding_shell_prompt(monkeypatch):
+@pytest.mark.parametrize(("before", "heading", "prefix", "valid"), [
+    ("", "To continue this session, run:", "  codex resume ", True),
+    ("", "", "Session ID: ", True),
+    (f"Session ID: {REFERENCE}", "", "Session ID: ", False),
+    ("", "Session ID: 00000000-0000-0000-0000-000000000001", "Session ID: ", False),
+])
+async def test_capture_reads_only_finished_command_excluding_shell_prompt(
+    monkeypatch, before, heading, prefix, valid,
+):
     from contextlib import nullcontext
 
     monkeypatch.setattr(layouts, "Transaction", lambda _: nullcontext())
@@ -356,19 +365,23 @@ async def test_capture_reads_only_finished_command_excluding_shell_prompt(monkey
     by_id = AsyncMock(return_value=previous)
     monkeypatch.setattr(layouts, "async_get_prompt_by_id", by_id)
     lines = ["› Ask Codex to do anything", "GPT-6", "? for shortcuts"]
-    screen = _screen(*lines)
+    screen = _screen(before, *lines)
     staged = ["› /exit  exit Codex", "", "› /exit", "", "GPT-6 · project"]
     edited = _screen(*staged)
     session = SimpleNamespace(
         session_id="s", async_get_screen_contents=AsyncMock(side_effect=[screen, edited]),
         async_send_text=AsyncMock(), async_get_contents=AsyncMock(return_value=[
-            SimpleNamespace(string="To continue this session, run:", hard_eol=True),
-            SimpleNamespace(string="  codex resume " + REFERENCE[:20], hard_eol=False),
+            SimpleNamespace(string=heading, hard_eol=True),
+            SimpleNamespace(string=prefix + REFERENCE[:20], hard_eol=False),
             SimpleNamespace(string=REFERENCE[20:], hard_eol=True),
         ]),
     )
-    result = await layouts.capture_exit(None, session, "codex", lambda: True, 91, None)
-    assert result == {"agent": "codex", "reference": REFERENCE}
+    capture = layouts.capture_exit(None, session, "codex", lambda: True, 91, None)
+    if valid:
+        assert await capture == {"agent": "codex", "reference": REFERENCE}
+    else:
+        with pytest.raises(layouts.LayoutError, match="Resume ID unavailable"):
+            await capture
     assert session.async_send_text.await_args_list == [
         call("/exit", suppress_broadcast=True), call("\r", suppress_broadcast=True),
     ]
@@ -512,7 +525,13 @@ async def test_capture_is_incremental_and_refuses_changed_agent(monkeypatch, tmp
 
 
 @pytest.mark.parametrize("presaved", [True, False])
-async def test_missing_shell_mark_requires_foreground_agent_and_confirmed_exit(monkeypatch, presaved):
+@pytest.mark.parametrize("output", [
+    ("To continue this session, run:", f"codex resume {REFERENCE}"),
+    ("❯ cxx", f"Session ID: {REFERENCE}"),
+])
+async def test_missing_shell_mark_requires_foreground_agent_and_confirmed_exit(
+    monkeypatch, presaved, output,
+):
     from contextlib import nullcontext
 
     monkeypatch.setattr(layouts, "Transaction", lambda _: nullcontext())
@@ -528,7 +547,7 @@ async def test_missing_shell_mark_requires_foreground_agent_and_confirmed_exit(m
         async_get_screen_contents=AsyncMock(side_effect=[
             _screen("› Ask Codex to do anything", "? for shortcuts"),
             _screen("› /exit  exit Codex", "", "› /exit", "", "GPT-6 · project"),
-            _screen("To continue this session, run:", f"codex resume {REFERENCE}", "$ ", *([""] * 30)),
+            _screen(*output, "$ ", *([""] * 30)),
         ]),
     )
     args = (None, session, "codex", lambda: True, 91, expected if presaved else None)
