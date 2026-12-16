@@ -43,18 +43,22 @@ from iterm_agents.layouts import (
     Layout,
     LayoutError,
     Pane,
+    WindowLayout,
     capture_exit,
     capture_tree,
     layout_path,
+    layout_windows,
     load_history,
     pane_profile,
-    panes,
     parse_resume_hint,
     restore_tabs,
     resume_command,
     resume_in_pane,
     save_layout,
     select_panes,
+    visible_frame,
+    visible_screens,
+    window_panes,
     write_json,
 )
 from iterm_agents.models import AgentInfo, AgentState, AgentType, GitInfo, SessionGroup, SessionRow
@@ -132,6 +136,11 @@ class ResumeQueue:
     session_id: str = ""
     issue: str = ""
     stopped: bool = False
+    destinations: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def target(self) -> str:
+        return self.destinations.get(self.session_id, self.window)
 
     def status(self) -> str:
         return json.dumps(
@@ -141,6 +150,7 @@ class ResumeQueue:
                 "total": self.total,
                 "agent": self.agent,
                 "session": self.session_id,
+                "target": self.target,
                 "paused": not self.gate.is_set(),
                 "issue": self.issue,
             }
@@ -1520,8 +1530,33 @@ class AgentMonitorServer:
             self._item_order[(root, "")] = repo_order
 
     async def _handle_layout_page(self, request: web.Request) -> web.Response:
+        html = LAYOUT_DIALOG_HTML
+        if request.query.get("mode") == "save":
+            app = self._iterm_app or await iterm2.app.async_get_app(self.connection)
+            if app is None:
+                raise web.HTTPServiceUnavailable(text="Could not list terminal windows.")
+            windows = []
+            for window in app.terminal_windows:
+                if not window.tabs:
+                    continue
+                tab = window.current_tab or window.tabs[0]
+                session = tab.current_session
+                windows.append(
+                    {
+                        "id": window.window_id,
+                        "title": session.name if session else "",
+                        "tabs": len(window.tabs),
+                        "panes": sum(len(t.sessions) for t in window.tabs),
+                    }
+                )
+            if len(windows) > 1:
+                windows.sort(key=lambda w: w["id"] != request.query.get("window"))
+                encoded = json.dumps(windows).replace("<", r"\u003c")
+                html = html.replace(
+                    "const availableWindows = [];", f"const availableWindows = {encoded};"
+                )
         return web.Response(
-            text=LAYOUT_DIALOG_HTML,
+            text=html,
             content_type="text/html",
             headers={"Cache-Control": "no-store", "X-Frame-Options": "DENY"},
         )
@@ -1596,7 +1631,7 @@ class AgentMonitorServer:
             except Exception as error:
                 print(f"iterm-agents: layout {action} failed ({type(error).__name__})", flush=True)
                 message = (
-                    "iTerm2 could only restore part of the layout. Check the tabs in this window."
+                    "Restore interrupted. Check the new windows and tabs before trying again."
                     if action in ("restore", "resume")
                     else "Could not read or save the layout. Try again."
                 )
@@ -1619,13 +1654,30 @@ class AgentMonitorServer:
             if self._scan_error:
                 raise LayoutError("Cannot verify agents. Try again after a successful scan.")
         if action in ("inspect", "save"):
-            assert window is not None
-            tabs = list(window.tabs)
-            active_tab = next((i for i, tab in enumerate(tabs) if tab == window.current_tab), 0)
-            tab_layouts = [(tab.root, tab.active_session_id or "") for tab in tabs]
-            sessions = [session for root, _ in tab_layouts for session in root.sessions]
-            if any(tab.minimized_sessions for tab in tabs):
-                raise LayoutError("Show all panes in this window before saving the layout.")
+            assert app is not None
+            ids = data.get("windows", [window_id])
+            if (
+                not isinstance(ids, list)
+                or not ids
+                or not all(isinstance(i, str) for i in ids)
+                or len(set(ids)) != len(ids)
+            ):
+                raise LayoutError("Choose one or more terminal windows.")
+            sources = {}
+            sessions = []
+            owners = {}
+            for source_id in ids:
+                source = app.get_window_by_id(source_id)
+                if source is None or not source.tabs:
+                    raise LayoutError("A selected window closed. Open Save Layout again.")
+                if any(tab.minimized_sessions for tab in source.tabs):
+                    raise LayoutError("Show all panes in the selected windows before saving.")
+                members = [s for t in source.tabs for s in t.root.sessions]
+                sources[source_id] = {s.session_id for s in members}
+                owners.update(dict.fromkeys(sources[source_id], source_id))
+                sessions.extend(members)
+            if len(owners) != len(sessions):
+                raise LayoutError("Panes changed. Open Save Layout again.")
             agents = {row["id"]: row.get("agent_type", "") for row in self._scan_cache[1]}
             metadata = await self._layout_panes(sessions, agents)
 
@@ -1635,6 +1687,7 @@ class AgentMonitorServer:
                 "panes": [
                     {
                         **pane,
+                        "window": owners[sid],
                         "pid": observed[sid]["agent_pid"],
                         "state": observed[sid]["agent_state"],
                     }
@@ -1653,13 +1706,13 @@ class AgentMonitorServer:
             )
             return {
                 "panes": [
-                    {**pane, "hint": hint}
+                    {**pane, "hint": hint, "window": owners[pane["id"]]}
                     for pane, hint in zip(metadata.values(), hints, strict=True)
                 ]
             }
 
         if action == "save":
-            assert window is not None
+            assert app is not None
             name = data.get("name", "")
             if not isinstance(name, str) or len(name) > 80 or not name.isprintable():
                 raise LayoutError("Use a layout name of up to 80 characters.")
@@ -1675,47 +1728,76 @@ class AgentMonitorServer:
                         f"Enter a valid resume command for {metadata[pane_id]['title']}."
                     )
                 metadata[pane_id]["conversation"] = conversation
-            frame = await window.async_get_frame()
+            saved_windows: list[WindowLayout] = []
+            for source_id, member_ids in sources.items():
+                source = app.get_window_by_id(source_id)
+                if source is None:
+                    raise LayoutError("A selected window closed. Open Save Layout again.")
+                frame = await source.async_get_frame()
+                tabs = source.tabs
+                if (
+                    not tabs
+                    or any(tab.minimized_sessions for tab in tabs)
+                    or member_ids != {s.session_id for t in tabs for s in t.root.sessions}
+                ):
+                    raise LayoutError("Panes changed. Open Save Layout again.")
+                saved_windows.append(
+                    {
+                        "source": source_id,
+                        "origin": [int(frame.origin.x), int(frame.origin.y)],
+                        "size": [int(frame.size.width), int(frame.size.height)],
+                        "active_tab": next(
+                            (i for i, t in enumerate(tabs) if t == source.current_tab), 0
+                        ),
+                        "tabs": [
+                            {
+                                "root": capture_tree(t.root, metadata),
+                                "active": t.active_session_id or "",
+                            }
+                            for t in tabs
+                        ],
+                        "groups": self._capture_layout_groups(member_ids),
+                    }
+                )
             saved: Layout = {
+                **saved_windows[0],
+                "additional_windows": saved_windows[1:],
                 "name": name.strip(),
                 "saved_at": time.time(),
                 "id": uuid4().hex,
-                "size": [int(frame.size.width), int(frame.size.height)],
-                "active_tab": active_tab,
-                "tabs": [
-                    {"root": capture_tree(root, metadata), "active": active}
-                    for root, active in tab_layouts
-                ],
-                "groups": self._capture_layout_groups(set(metadata)),
             }
             await asyncio.to_thread(save_layout, saved)
             if data.get("exit"):
                 return {"layout": saved["id"]}
             return {
-                "tabs": len(saved["tabs"]),
-                "groups": len(saved["groups"]),
+                "tabs": sum(len(w["tabs"]) for w in saved_windows),
+                "groups": sum(len(w["groups"]) for w in saved_windows),
                 "conversations": len(hints_by_id),
             }
 
         history = await asyncio.to_thread(load_history)
         if action == "load":
-            return {
-                "history": [
+            entries = []
+            for item in history:
+                previews = [
+                    {"tabs": len(w["tabs"]), "groups": w["groups"], "panes": list(window_panes(w))}
+                    for w in layout_windows(item)
+                ]
+                entries.append(
                     {
                         "id": item["id"],
                         "name": item["name"],
                         "saved_at": item["saved_at"],
-                        "tabs": len(item["tabs"]),
-                        "groups": item["groups"],
-                        "panes": [p for tab in item["tabs"] for p in panes(tab["root"])],
+                        **({"windows": previews} if len(previews) > 1 else previews[0]),
                     }
-                    for item in history
-                ]
-            }
+                )
+            return {"history": entries}
         snapshot = next((item for item in history if item["id"] == data.get("layout")), None)
         if snapshot is None:
             raise web.HTTPConflict(text="This layout is no longer saved. Open Resume again.")
-        saved_panes = {pane["id"]: pane for tab in snapshot["tabs"] for pane in panes(tab["root"])}
+        windows = layout_windows(snapshot)
+        multi = len(windows) > 1
+        saved_panes = {pane["id"]: pane for w in windows for pane in window_panes(w)}
         if action == "attach":
             commands = data.get("hints")
             if (
@@ -1740,6 +1822,12 @@ class AgentMonitorServer:
             sid = data.get("pane")
             if not isinstance(sid, str) or sid not in saved_panes:
                 raise LayoutError("Choose a saved pane.")
+            if not any(
+                w.get("source", window_id) == window_id
+                and any(p["id"] == sid for p in window_panes(w))
+                for w in windows
+            ):
+                raise LayoutError("Pane moved or closed.")
             pane = saved_panes[sid]
             agent = pane["agent"]
             if agent not in ("agy", "codex") or pane["conversation"]:
@@ -1820,8 +1908,8 @@ class AgentMonitorServer:
                 or not set(ids) <= saved_panes.keys()
             ):
                 raise LayoutError("Choose panes from this saved layout.")
-            snapshot = select_panes(snapshot, set(ids))
             keep = set(ids)
+            windows = [part for w in windows if (part := select_panes(w, keep))["tabs"]]
             saved_panes = {i: p for i, p in saved_panes.items() if i in keep}
         conversations = {i: pane for i, pane in saved_panes.items() if pane["conversation"]}
         selected = data.get("selected")
@@ -1851,24 +1939,57 @@ class AgentMonitorServer:
             profiles[pane["id"]] = pane_profile(path)
 
         assert window is not None
+        destinations: dict[str, str] = {}
         if action == "resume":
             tab = await window.async_create_tab(profile_customizations=profiles[selected[0]])
             if tab is None or not tab.sessions:
                 raise LayoutError("iTerm2 could not create a tab for the conversation.")
             restored = {selected[0]: tab.sessions[0]}
         else:
-            restored = await restore_tabs(window, snapshot, profiles, warnings)
+            restore_positions = data.get("positions", True)
+            if not isinstance(restore_positions, bool):
+                raise LayoutError("Invalid window placement option.")
+            screens = []
+            if multi and restore_positions:
+                screens = await asyncio.to_thread(visible_screens)
+                if not screens:
+                    warnings.append("Could not check displays. Used iTerm2 window placement.")
+            restored = {}
+            for part in windows:
+                target = window
+                if multi:
+                    first = next(window_panes(part))
+                    created = await iterm2.window.Window.async_create(
+                        self.connection, profile_customizations=profiles[first["id"]]
+                    )
+                    if created is None or not created.tabs:
+                        raise LayoutError(
+                            "Could not create a window. Check any windows already opened."
+                        )
+                    target = created
+                    if screens:
+                        try:
+                            await target.async_set_frame(visible_frame(part, screens))
+                        except Exception:
+                            warnings.append("Could not restore a window position.")
+                opened = await restore_tabs(target, part, profiles, warnings, new_window=multi)
+                restored.update(opened)
+                if multi:
+                    for session in opened.values():
+                        destinations[session.session_id] = target.window_id
             async with self._scan_lock:
                 app = await iterm2.app.async_get_app(self.connection)
                 if app is not None:
                     self._index_layout(app)
-                self._restore_layout_groups(snapshot["groups"], restored)
+                self._restore_layout_groups([g for w in windows for g in w["groups"]], restored)
                 if not self._save_sidebar():
                     warnings.append("Could not save custom groups for the next monitor restart.")
 
         if selected:
             assert isinstance(window_id, str)
-            queue = self._resume_queue = ResumeQueue(window_id, len(selected))
+            queue = self._resume_queue = ResumeQueue(
+                window_id, len(selected), destinations=destinations
+            )
             queue.gate.set()
             chosen = set(selected)
             steps = [(restored[i], pane) for i, pane in conversations.items() if i in chosen]
@@ -1898,7 +2019,7 @@ class AgentMonitorServer:
                     r["agent_pid"]
                     for r in rows
                     if r["id"] == session.session_id
-                    and r["window_id"] == queue.window
+                    and r["window_id"] == queue.target
                     and r["agent_type"] == agent
                 ),
                 0,
@@ -1937,7 +2058,7 @@ class AgentMonitorServer:
 
                 def allowed(session: iterm2.session.Session = session) -> bool:
                     return not queue.stopped and session.session_id in self._window_sessions(
-                        queue.window
+                        queue.target
                     )
 
                 try:

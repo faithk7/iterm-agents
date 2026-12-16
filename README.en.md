@@ -3,7 +3,7 @@
 [简体中文](README.md) · **English**
 
 See which coding agents are working and which have finished a turn, right in
-iTerm2. Click a session to jump to its pane, or save a window layout and reopen
+iTerm2. Click a session to jump to its pane, or save a workspace and reopen
 just the groups you need later.
 
 [Quick start](#quick-start) · [Using the panel](#using-the-panel) · [Save and restore layouts](#save-and-restore-layouts) · [Troubleshooting](#troubleshooting)
@@ -95,11 +95,13 @@ Labels last until the session closes or the monitor restarts.
 
 ## Save and restore layouts
 
-### Save a window
+### Save one or more windows
 
-**Save Layout** captures the current window's tabs, split panes, working
-directories, and groups. Give the layout a name if you'd like, then choose
-what to reopen.
+**Save Layout** captures tabs, split panes, working directories, groups, and
+the active tab and pane in each window. When several iTerm2 windows are open,
+only the current one is checked by default. Check other windows or use
+**Select all windows** to save them together. With one window open, the
+selector stays hidden. Give the layout a name if you'd like.
 
 | Save option | What reopens |
 | --- | --- |
@@ -129,8 +131,14 @@ automatic launches and reliable command boundaries.
    on any pane to open a shell there, or clear **Resume all** for shells only.
 4. Click **Resume** with the conversation count or **Restore layout only**.
 
-The panel opens the selected panes in new tabs in the current window, leaving
-existing tabs open. It starts conversations one at a time in saved pane order.
+Single-window layouts open in new tabs in the current window. Multi-window
+layouts let you select entire windows and open a new window for each one
+with selected panes. Existing windows and tabs stay open. Clear **Restore
+window positions** to use iTerm2's default placement. If a display is missing,
+the panel fits the saved windows onto an available display.
+
+The panel where you clicked **Resume** controls the queue across all windows.
+It starts conversations one at a time in saved pane order.
 For Codex and agy, it checks the resume command and waits for the agent to be
 ready. It can verify the command from the foreground process even when the
 shell prompt is hidden.

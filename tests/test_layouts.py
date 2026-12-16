@@ -650,3 +650,109 @@ async def test_codex_redraw_timeout_never_sends_enter(monkeypatch):
     with pytest.raises(layouts.LayoutError, match="Enter was not sent"):
         await layouts.capture_exit(None, session, "codex", lambda: True, 91, saved)
     session.async_send_text.assert_awaited_once_with("/exit", suppress_broadcast=True)
+
+
+async def test_workspace_round_trip_and_partial_restore(monkeypatch, tmp_path):
+    monkeypatch.setattr(layouts, "layout_path", lambda: tmp_path / "layout.json")
+
+    def tab(sid):
+        session = SimpleNamespace(
+            session_id=sid, name=sid, grid_size=iterm2.Size(80, 24),
+            async_get_variable=AsyncMock(return_value=str(tmp_path)), async_activate=AsyncMock(),
+        )
+        root = SimpleNamespace(children=[session], sessions=[session])
+        return SimpleNamespace(
+            tab_id=sid, sessions=[session], root=root, active_session_id=sid,
+            current_session=session, minimized_sessions=[],
+        )
+
+    def window(wid, x, *tabs):
+        frame = iterm2.Frame(iterm2.Point(x, 50), iterm2.Size(800, 600))
+        return SimpleNamespace(
+            window_id=wid, tabs=list(tabs), current_tab=tabs[-1],
+            async_get_frame=AsyncMock(return_value=frame), async_set_frame=AsyncMock(),
+            async_create_tab=AsyncMock(),
+        )
+
+    left = window("left", -900, tab("one"), tab("shell"))
+    right = window("right", 2500, tab("two"))
+    live = {"left": left, "right": right}
+    app = SimpleNamespace(terminal_windows=live.values(), get_window_by_id=live.get)
+    monkeypatch.setattr(iterm2.app, "async_get_app", AsyncMock(return_value=app))
+    server = AgentMonitorServer(connection=None)
+    server._refresh_sessions = AsyncMock()
+    server._layout_hint = AsyncMock(return_value="")
+    server._scan_cache = (1, [
+        {"id": sid, "window_id": owner, "root_repo": "repo", "agent_type": "agy",
+         "agent_pid": i, "agent_state": "idle"}
+        for i, (sid, owner) in enumerate([("one", "left"), ("two", "right")], 1)
+    ])
+    server._groups = {"g": {"id": "g", "root_repo": "repo", "name": "Test", "color": "#aaa"}}
+    server._session_group_ids = {"one": "g", "two": "g"}
+    scope = {"window": "left", "windows": ["left", "right"]}
+    for invalid in ([], ["left", "left"], ["right", "gone"], [1]):
+        with pytest.raises(layouts.LayoutError):
+            await server._edit_layout("save", {**scope, "windows": invalid})
+    assert not layouts.load_history()
+    inspected = await server._edit_layout("inspect", {**scope, "exit": True})
+    assert [p["window"] for p in inspected["panes"]] == ["left", "right"]
+    saved = await server._edit_layout("save", {**scope, "exit": True, "name": "Work"})
+    capture = AsyncMock(return_value={"agent": "agy", "reference": "second"})
+    monkeypatch.setattr("iterm_agents.server.capture_exit", capture)
+    request = {**saved, "pane": "two", "pid": 2}
+    with pytest.raises(layouts.LayoutError, match="moved"):
+        await server._edit_layout("capture", {**request, "window": "left"})
+    capture.assert_not_awaited()
+    await server._edit_layout("capture", {**request, "window": "right"})
+    capture.assert_awaited_once()
+    await server._edit_layout("attach", {
+        **saved, "window": "left", "hints": {"one": "agy --conversation first"},
+    })
+    [preview] = (await server._edit_layout("load", {}))["history"]
+    assert [w["tabs"] for w in preview["windows"]] == [2, 1]
+    assert [w["groups"][0]["members"] for w in preview["windows"]] == [["one"], ["two"]]
+    assert [w["panes"][0]["conversation"]["reference"] for w in preview["windows"]] == [
+        "first", "second",
+    ]
+
+    async def create(*args, **kwargs):
+        wid = f"new-{len(live)}"
+        live[wid] = window(wid, 0, tab(wid))
+        live[wid].async_create_tab.return_value = tab(wid + "-shell")
+        return live[wid]
+
+    create_window = AsyncMock(side_effect=create)
+    monkeypatch.setattr(iterm2.Window, "async_create", create_window)
+    monkeypatch.setattr("iterm_agents.server.visible_screens", lambda: [
+        [0, 0, 1200, 800], [-1000, 0, 1000, 800],
+    ])
+    launches = []
+
+    async def launch(connection, session, pane, allowed):
+        assert allowed()
+        status = json.loads(server._resume_queue.status())
+        launches.append((pane["id"], status["target"], server._resume_queue.window))
+        return ""
+
+    monkeypatch.setattr("iterm_agents.server.resume_in_pane", launch)
+    server._wait_ready = AsyncMock()
+    restore = {**saved, "window": "left", "selected": ["two", "one"]}
+    assert await server._edit_layout("restore", restore) == {"warnings": []}
+    await asyncio.wait_for(asyncio.gather(*server._detached_tasks), 2)
+    assert launches == [("one", "new-2", "left"), ("two", "new-3", "left")]
+    assert create_window.await_count == 2
+    assert live["new-2"].async_set_frame.await_args.args[0].origin.x == -900
+    assert live["new-3"].async_set_frame.await_args.args[0].origin.x == 400
+    assert live["new-2"].async_create_tab.await_args.kwargs["index"] == 1
+    live["new-2"].async_create_tab.return_value.sessions[0].async_activate.assert_awaited_with()
+    live["new-3"].async_create_tab.assert_not_awaited()
+    assert server._session_group_ids["new-2"] != server._session_group_ids["new-3"]
+    await server._edit_layout("restore", {
+        **restore, "panes": ["two"], "selected": [], "positions": False,
+    })
+    await asyncio.gather(*server._detached_tasks)
+    assert create_window.await_count == 3
+    live["new-4"].async_set_frame.assert_not_awaited()
+    left.async_create_tab.assert_not_awaited()
+    right.async_create_tab.assert_not_awaited()
+    assert len(launches) == 2

@@ -242,6 +242,12 @@ LAYOUT_DIALOG_HTML = (
   .pane-row strong, .pane-row small, .group-head strong {
     display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
   }
+  .window-row { padding: 8px 10px; border-radius: var(--radius); }
+  .window-row:hover { background: #333337; }
+  .window-row strong { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .window-row small { margin-left: auto; white-space: nowrap; }
+  .window-tree > .members { padding: 4px 0 0 14px; }
+  .window-tree > .group-head { background: #70b4ef20; }
   .pane-row strong { font-weight: 500; }
   .pane-row small { font-size: 12px; }
   #layout-actions span { margin-right: auto; align-self: center; font-size: 12px; }
@@ -268,6 +274,8 @@ LAYOUT_DIALOG_HTML = (
     const messages = window.webkit?.messageHandlers;
     const params = new URLSearchParams(location.search);
     const panelWindowId = params.get('window');
+    const availableWindows = [];
+    const count = (n, label) => n + ' ' + label + (n === 1 ? '' : 's');
 
     function layoutStatus(message) {
       document.getElementById('layout-dialog-status').textContent = message;
@@ -347,7 +355,9 @@ LAYOUT_DIALOG_HTML = (
       const label = document.createElement('label');
       label.innerHTML = '<input type="checkbox"><span><strong></strong><small></small></span>';
       const agent = pane.conversation?.agent || pane.agent;
-      const title = (agent ? agent + ' · ' : '') + pane.title;
+      const index = availableWindows.findIndex(w => w.id === pane.window);
+      const prefix = index < 0 ? '' : 'Window ' + (index + 1) + ' · ';
+      const title = prefix + (agent ? agent + ' · ' : '') + pane.title;
       label.querySelector('strong').textContent = title;
       label.querySelector('small').textContent = pane.path || 'Folder unavailable';
       label.title = title + ' — ' + pane.path;
@@ -374,7 +384,7 @@ LAYOUT_DIALOG_HTML = (
       layoutDialog.close();
     }
 
-    function chooseExits(panes, name) {
+    function chooseExits(panes, name, scope) {
       const description = document.getElementById('layout-description');
       description.textContent = panes.length
         ? 'Exit checked idle agents one at a time. All panes stay open and are saved.'
@@ -400,7 +410,7 @@ LAYOUT_DIALOG_HTML = (
       const selected = () => rows.filter(r => r.check.checked);
       layoutActions([['Save layout only', () => {
         const targets = selected();
-        runLayoutAction('save', {name: name.value.trim(), hints: {}, exit: true},
+        runLayoutAction('save', {...scope, name: name.value.trim(), hints: {}, exit: true},
           async ({layout}) => {
             const missing = [];
             const warnings = [];
@@ -410,7 +420,7 @@ LAYOUT_DIALOG_HTML = (
               status.textContent = 'Waiting for resume ID…';
               try {
                 const result = await layoutRequest('capture', {
-                  layout, pane: pane.id, pid: pane.pid,
+                  layout, pane: pane.id, pid: pane.pid, window: pane.window || panelWindowId,
                 });
                 status.textContent = result.warning
                   ? 'Saved · ' + result.warning : 'Saved & exited';
@@ -480,15 +490,24 @@ LAYOUT_DIALOG_HTML = (
       showLayoutDialog('Save Layout', 'Save any coding-agent conversations with this layout?');
       const name = document.getElementById('layout-name');
       name.hidden = false;
-      const save = hints => runLayoutAction('save', {hints, name: name.value.trim()}, data => {
-        const tabs = data.tabs + (data.tabs === 1 ? ' tab' : ' tabs');
+      const choices = document.getElementById('layout-choices');
+      const inputs = [];
+      const selected = () => inputs.filter(input => input.checked).map(input => input.value);
+      const scope = () => inputs.length ? {windows: selected()} : {};
+      const save = hints => runLayoutAction('save', {
+        ...scope(), hints, name: name.value.trim(),
+      }, data => {
+        const windows = selected().length;
+        const tabs = (windows > 1 ? count(windows, 'window') + ', ' : '')
+          + count(data.tabs, 'tab');
         const groups = data.groups
           ? ` and ${data.groups} custom ${data.groups === 1 ? 'group' : 'groups'}` : '';
         finishLayout(`Layout saved with ${tabs}${groups}.`);
       });
       layoutActions([
         ['Save layout only', () => save({})],
-        ['Choose conversations', () => runLayoutAction('inspect', {}, data => {
+        ['Choose conversations', () => runLayoutAction('inspect', scope(), data => {
+          choices.replaceChildren();
           document.getElementById('layout-description').textContent =
             'Choose conversations to save, or paste a resume command for a pane.';
           const fields = data.panes.map(layoutChoice);
@@ -497,9 +516,47 @@ LAYOUT_DIALOG_HTML = (
             save(Object.fromEntries(checked.map(field => [field.id, field.input.value])));
           }]]);
         })],
-        ['Exit & Save…', () => runLayoutAction('inspect', {exit: true},
-          data => chooseExits(data.panes, name))],
+        ['Exit & Save…', () => runLayoutAction('inspect', {...scope(), exit: true}, data => {
+          choices.replaceChildren();
+          chooseExits(data.panes, name, scope());
+        })],
       ]);
+      if (availableWindows.length < 2) return;
+      choices.innerHTML = `
+        <div class="tree-toolbar">
+          <label><input type="checkbox">Select all windows</label>
+          <small role="status"></small>
+        </div>
+        <div class="group-list"></div>`;
+      const all = choices.querySelector('input');
+      const list = choices.querySelector('.group-list');
+      for (const [i, w] of availableWindows.entries()) {
+        const row = document.createElement('label');
+        row.className = 'window-row';
+        row.innerHTML = '<input type="checkbox"><strong></strong><small></small>';
+        const input = row.querySelector('input');
+        input.value = w.id;
+        input.checked = w.id === panelWindowId;
+        inputs.push(input);
+        row.querySelector('strong').textContent = 'Window ' + (i + 1)
+          + (input.checked ? ' (current)' : '') + (w.title ? ' · ' + w.title : '');
+        row.querySelector('small').textContent = count(w.tabs, 'tab') + ' · '
+          + count(w.panes, 'pane');
+        list.append(row);
+      }
+      all.onchange = () => inputs.forEach(input => { input.checked = all.checked; });
+      function sync() {
+        const n = selected().length;
+        all.checked = n === inputs.length;
+        all.indeterminate = n > 0 && !all.checked;
+        choices.querySelector('small').textContent = count(n, 'window') + ' selected';
+        const actions = document.querySelectorAll('#layout-actions button:not(:first-child)');
+        for (const button of actions) {
+          button.disabled = !n;
+        }
+      }
+      choices.querySelector('.tree-toolbar').onchange = list.onchange = sync;
+      sync();
     }
 
     function openResumeLayout() {
@@ -522,11 +579,16 @@ LAYOUT_DIALOG_HTML = (
         choices.append(picker, tree);
         function render() {
           const layout = history[picker.selectedIndex];
-          const count = (n, label) => n + ' ' + label + (n === 1 ? '' : 's');
+          const windows = layout.windows || [layout];
+          const multi = windows.length > 1;
+          const tabs = windows.reduce((n, w) => n + w.tabs, 0);
+          const groupCount = windows.reduce((n, w) => n + w.groups.length, 0);
+          const paneCount = windows.reduce((n, w) => n + w.panes.length, 0);
           description.textContent = [
-            count(layout.tabs, 'tab'), count(layout.groups.length, 'group'),
-            count(layout.panes.length, 'pane'), 'New tabs · Resume one at a time',
-          ].join(' · ');
+            multi ? count(windows.length, 'window') : '', count(tabs, 'tab'),
+            count(groupCount, 'group'), count(paneCount, 'pane'),
+            multi ? 'New windows' : 'New tabs · Resume one at a time',
+          ].filter(Boolean).join(' · ');
           tree.innerHTML = `
             <div class="tree-toolbar">
               <label><input type="checkbox" id="all-panes">Select all panes</label>
@@ -542,8 +604,13 @@ LAYOUT_DIALOG_HTML = (
           const resume = tree.querySelector('#resume-available');
           const rows = [];
           const groups = [];
-          const remaining = new Map(layout.panes.map(p => [p.id, p]));
-          function addGroup(name, color, members) {
+          if (multi) {
+            tree.insertAdjacentHTML('beforeend', `
+              <label class="resume-option">
+                <input type="checkbox" id="positions" checked>Restore window positions
+              </label>`);
+          }
+          function section(parent, name, color) {
             const group = document.createElement('section');
             group.innerHTML = `
               <div class="group-head">
@@ -560,8 +627,19 @@ LAYOUT_DIALOG_HTML = (
             toggle.querySelector('strong').textContent = name;
             const tally = toggle.querySelector('small');
             const body = group.querySelector('.members');
-            list.append(group);
-            const items = members.map(id => {
+            parent.append(group);
+            const items = [];
+            groups.push({check, items, tally, toggle, body});
+            check.onchange = () => items.forEach(item => { item.select.checked = check.checked; });
+            toggle.onclick = () => {
+              body.hidden = !body.hidden;
+              sync();
+            };
+            return {body, items};
+          }
+          function addGroup(parent, remaining, name, color, members) {
+            const {body, items} = section(parent, name, color);
+            for (const id of members) {
               const pane = remaining.get(id);
               remaining.delete(id);
               const row = document.createElement('div');
@@ -584,18 +662,28 @@ LAYOUT_DIALOG_HTML = (
                 row.append(shell);
               }
               body.append(row);
-              return {id, select, launch};
-            });
+              items.push({id, select, launch});
+            }
             rows.push(...items);
-            groups.push({check, items, tally, toggle, body});
-            check.onchange = () => items.forEach(item => { item.select.checked = check.checked; });
-            toggle.onclick = () => {
-              body.hidden = !body.hidden;
-              sync();
-            };
           }
-          for (const group of layout.groups) addGroup(group.name, group.color, group.members);
-          if (remaining.size) addGroup('Ungrouped', '#999', [...remaining.keys()]);
+          for (const [index, w] of windows.entries()) {
+            const remaining = new Map(w.panes.map(p => [p.id, p]));
+            const start = rows.length;
+            const title = 'Window ' + (index + 1) + ' · ' + w.panes[0].title;
+            const branch = multi ? section(list, title, 'var(--blue)') : null;
+            const parent = branch?.body || list;
+            for (const group of w.groups) {
+              addGroup(parent, remaining, group.name, group.color, group.members);
+            }
+            if (remaining.size) {
+              addGroup(parent, remaining, 'Ungrouped', '#999', [...remaining.keys()]);
+            }
+            if (branch) {
+              parent.parentElement.classList.add('window-tree');
+              parent.hidden = false;
+              branch.items.push(...rows.slice(start));
+            }
+          }
           if (groups.length === 1) groups[0].body.hidden = false;
           if (!rows.some(row => row.launch)) {
             resume.parentElement.textContent = 'No conversations saved. Panes open as shells.';
@@ -614,6 +702,7 @@ LAYOUT_DIALOG_HTML = (
             const chosen = selected();
             runLayoutAction('restore', {
               layout: layout.id,
+              ...(multi ? {positions: tree.querySelector('#positions').checked} : {}),
               panes: chosen.map(row => row.id),
               selected: chosen.filter(row => row.launch?.checked).map(row => row.id),
             }, data => finishLayout(['Layout restored.', ...data.warnings].join(' ')));

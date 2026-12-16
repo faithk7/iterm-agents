@@ -1,4 +1,4 @@
-"""Save an iTerm window's layout and rebuild its tabs with fresh terminal sessions."""
+"""Save iTerm windows and rebuild their tabs with fresh terminal sessions."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shlex
+import subprocess
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -18,7 +19,7 @@ from iterm2.prompt import PromptState, async_get_last_prompt, async_get_prompt_b
 from iterm2.screen import ScreenContents
 from iterm2.session import Session, Splitter
 from iterm2.transaction import Transaction
-from iterm2.util import Size
+from iterm2.util import Frame, Point, Size
 from iterm2.window import Window
 
 from iterm_agents.processes import foreground_agent
@@ -60,14 +61,30 @@ class GroupLayout(TypedDict):
     members: list[str]
 
 
-class Layout(TypedDict):
-    name: str
-    saved_at: float
-    id: str
+class WindowLayout(TypedDict):
+    source: str
+    origin: list[int]
     size: list[int]
     active_tab: int
     tabs: list[TabLayout]
     groups: list[GroupLayout]
+
+
+class Layout(WindowLayout):
+    name: str
+    saved_at: float
+    id: str
+    # The first window stays at the top level for older monitors.
+    additional_windows: list[WindowLayout]
+
+
+def layout_windows(layout: Layout) -> list[WindowLayout]:
+    return [layout, *layout.get("additional_windows", [])]
+
+
+def window_panes(window: WindowLayout) -> Iterator[Pane]:
+    for tab in window["tabs"]:
+        yield from panes(tab["root"])
 
 
 _RESUME = {"devin": "-r", "codex": "resume", "claude": "--resume", "agy": "--conversation"}
@@ -217,7 +234,7 @@ def _prune(node: Pane | Split, keep: set[str], size: list[int]) -> Pane | Split 
     return {"vertical": node["vertical"], "children": result}
 
 
-def select_panes(layout: Layout, keep: set[str]) -> Layout:
+def select_panes(layout: WindowLayout, keep: set[str]) -> WindowLayout:
     """Rebuild only the selected tabs, panes and group memberships."""
     tabs: list[TabLayout] = []
     active_tab = 0
@@ -282,18 +299,61 @@ async def fill_split(
         await fill_split(child, anchor, profiles, restored)
 
 
+def visible_screens() -> list[list[int]]:
+    script = """
+        ObjC.import('AppKit');
+        JSON.stringify($.NSScreen.screens.js.map(screen => {
+          const {origin, size} = screen.visibleFrame;
+          return [origin.x, origin.y, size.width, size.height];
+        }))
+    """
+    try:
+        output = subprocess.check_output(
+            ["/usr/bin/osascript", "-l", "JavaScript", "-e", script],
+            timeout=3,
+            stderr=subprocess.DEVNULL,
+        )
+        screens: list[list[int]] = json.loads(output)
+        return screens
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return []
+
+
+def visible_frame(layout: WindowLayout, screens: list[list[int]]) -> Frame:
+    x, y = layout["origin"]
+    width, height = layout["size"]
+
+    def overlap(screen: list[int]) -> int:
+        left, bottom, w, h = screen
+        dx = min(x + width, left + w) - max(x, left)
+        dy = min(y + height, bottom + h) - max(y, bottom)
+        return max(0, dx) * max(0, dy)
+
+    left, bottom, w, h = max(screens, key=overlap)
+    width, height = min(width, w), min(height, h)
+    x = max(left, min(x, left + w - width))
+    y = max(bottom, min(y, bottom + h - height))
+    return Frame(Point(x, y), Size(width, height))
+
+
 async def restore_tabs(
     window: Window,
-    layout: Layout,
+    layout: WindowLayout,
     profiles: dict[str, LocalWriteOnlyProfile],
     warnings: list[str],
+    *,
+    new_window: bool = False,
 ) -> dict[str, Session]:
     tabs = layout["tabs"]
     restored: dict[str, Session] = {}
-    for index, saved_tab in enumerate(tabs, start=len(window.tabs)):
+    for index, saved_tab in enumerate(tabs, start=0 if new_window else len(window.tabs)):
         root = saved_tab["root"]
-        tab = await window.async_create_tab(
-            index=index, profile_customizations=profiles[next(panes(root))["id"]]
+        tab = (
+            window.tabs[0]
+            if index == 0 and new_window
+            else await window.async_create_tab(
+                index=index, profile_customizations=profiles[next(panes(root))["id"]]
+            )
         )
         if tab is None or not tab.sessions:
             raise LayoutError("iTerm2 could not open a saved tab in this window.")

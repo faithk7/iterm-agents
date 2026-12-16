@@ -308,7 +308,8 @@ AGENT_MONITOR_HTML = (
   <section id="resume-queue" class="connection-status" hidden>
     <div id="resume-note" role="status"></div>
     <progress id="resume-meter" aria-label="Resume progress"></progress>
-    <button id="resume-show" onclick="focusSession(this.dataset.session)">Show</button>
+    <button id="resume-show"
+            onclick="focusSession(this.dataset.session, this.dataset.target)">Show</button>
     <button id="resume-toggle" onclick="controlResume(this.dataset.action)">Pause</button>
     <button onclick="controlResume('stop')">Stop</button>
   </section>
@@ -389,7 +390,10 @@ AGENT_MONITOR_HTML = (
       if (!value) return;
       const queue = JSON.parse(value);
       box.dataset.queue = queue.id;
-      document.getElementById('resume-show').dataset.session = queue.session;
+      const show = document.getElementById('resume-show');
+      show.dataset.session = queue.session;
+      show.dataset.target = queue.target;
+      show.disabled = !queue.session;
       const meter = document.getElementById('resume-meter');
       meter.max = queue.total;
       meter.value = Math.max(0, queue.index - 1);
@@ -1682,11 +1686,11 @@ AGENT_MONITOR_HTML = (
       }
     }
 
-    async function focusSession(sessionId) {
+    async function focusSession(sessionId, owner = panelWindowId) {
       if (!panelWindowId) return;
       try {
         await panelRequest('/api/focus?session=' + encodeURIComponent(sessionId) +
-          '&window=' + encodeURIComponent(panelWindowId));
+          '&window=' + encodeURIComponent(owner));
       } catch(e) {
         showStatus('group-status', e.status
           ? 'Focus request failed (HTTP ' + e.status + ').'

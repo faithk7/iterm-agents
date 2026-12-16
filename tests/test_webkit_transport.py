@@ -18,7 +18,6 @@ import iterm2.rpc
 import pytest
 from aiohttp import web
 
-from iterm_agents.layout_dialog import LAYOUT_DIALOG_HTML
 from iterm_agents.server import AgentMonitorServer
 from iterm_agents.ui import AGENT_MONITOR_HTML
 
@@ -84,10 +83,10 @@ int main(int argc, char **argv) {
 @pytest.mark.parametrize(
     ("mode", "selection"),
     [("save", "partial"), ("save", "blank"), ("resume", "one"), ("resume", "all"),
-     ("resume", "group"), ("resume", "shells")],
+     ("resume", "group"), ("resume", "shells"), ("save", "windows"), ("resume", "windows")],
 )
 async def test_layout_picker_in_separate_webview(
-    webkit_probe: Path, mode: str, selection: str,
+    webkit_probe: Path, mode: str, selection: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The dialog submits pasted resume hints or the requested saved conversations."""
     server = AgentMonitorServer(connection=None)  # type: ignore[arg-type]
@@ -129,6 +128,12 @@ async def test_layout_picker_in_separate_webview(
                 }
                 for key in ("saved", "older")
             ]
+            if selection == "windows":
+                item = history[0]
+                item["windows"] = [
+                    {"tabs": 1, "groups": item["groups"], "panes": item["panes"][:2]},
+                    {"tabs": 1, "groups": [], "panes": item["panes"][2:]},
+                ]
             if selection == "group":
                 for pane in history[0]["panes"]:
                     pane.pop("conversation", None)
@@ -136,7 +141,17 @@ async def test_layout_picker_in_separate_webview(
         return {"warnings": []}
 
     server._edit_layout = edit
-    html = LAYOUT_DIALOG_HTML.replace("    startLayout();", """
+    terminal_windows = []
+    for wid in (["w2", "w1"] if selection == "windows" else ["w1"]):
+        current = SimpleNamespace(name="</script><b>unsafe</b>")
+        tab = SimpleNamespace(current_session=current, sessions=[current])
+        terminal_windows.append(SimpleNamespace(window_id=wid, current_tab=tab, tabs=[tab]))
+    monkeypatch.setattr(iterm2.app, "async_get_app", AsyncMock(
+        return_value=SimpleNamespace(terminal_windows=terminal_windows),
+    ))
+    page_request = SimpleNamespace(query={"mode": mode, "window": "w1"})
+    html = (await server._handle_layout_page(page_request)).text
+    html = html.replace("    startLayout();", """
     let releaseLoad;
     const loadGate = new Promise(resolve => { releaseLoad = resolve; });
     const sendLayoutRequest = layoutRequest;
@@ -182,6 +197,24 @@ async function waitFor(condition, message) {
     const actions = [...dialog.querySelectorAll('#layout-actions button')];
     check(actions.length === 4 && actions.every(b => b.offsetTop === actions[0].offsetTop)
       && dialog.scrollWidth === dialog.clientWidth, 'all four save actions fit on one row');
+    const windows = dialog.querySelectorAll('.window-row input');
+    if (params.get('selection') === 'windows') {
+      check(windows.length === 2 && windows[0].checked && !windows[1].checked &&
+        !dialog.querySelector('b'), 'only current window selected, safe titles');
+      windows[0].click();
+      check(button('Save layout only').disabled, 'empty window selection');
+      dialog.querySelector('.tree-toolbar input').click();
+      check(windows[0].checked && windows[1].checked, 'select all windows');
+      press('Choose conversations', 'Finding conversations…');
+      await waitFor(() => button('Save Layout'), 'workspace choices');
+      check(!dialog.querySelector('.window-row'), 'window picker is replaced');
+      press('Save Layout', 'Saving layout…');
+      await waitFor(() => !dialog.open, 'workspace saved');
+      check(notice.includes('2 windows'), 'window count');
+      window.webkit.messageHandlers.result.postMessage('DONE layouts worked');
+      return;
+    }
+    check(!windows.length && !dialog.querySelector('.tree-toolbar'), 'one window hides picker');
     press('Save layout only', 'Saving layout…');
     await waitFor(() => !dialog.open, 'layout-only save');
     check(notice === 'Layout saved with 1 tab.', 'single-tab notice');
@@ -223,7 +256,16 @@ async function waitFor(condition, message) {
     check(picker.options.length === 2 && picker.value === 'saved', 'newest first');
     check(dialog.clientWidth >= 500 && dialog.scrollWidth === dialog.clientWidth, 'wide picker');
     check(dialog.textContent.includes('Shell only') && !dialog.querySelector('b'), 'shell title');
-    if (params.get('selection') === 'all') {
+    if (params.get('selection') === 'windows') {
+      const windows = dialog.querySelectorAll('.window-tree > .group-head input');
+      check(windows.length === 2 && dialog.querySelector('#positions').checked, 'window picker');
+      windows[0].click();
+      check(dialog.querySelector('#all-panes').indeterminate &&
+        dialog.querySelector('#resume-available').disabled, 'whole window selection');
+      dialog.querySelector('#positions').click();
+      press('Restore layout only', 'Restoring layout…');
+    } else if (params.get('selection') === 'all') {
+      check(!dialog.querySelector('.window-tree, #positions'), 'no single window controls');
       press('Resume 2 conversations', 'Restoring layout…');
     } else if (params.get('selection') === 'shells') {
       dialog.querySelector('#resume-available').click();
@@ -281,6 +323,16 @@ async function waitFor(condition, message) {
         assert output.splitlines() == [
             b"layout measured", b"layout presented", b"DONE layouts worked",
         ], output.decode() + errors.decode()
+        if selection == "windows":
+            assert requests == ([
+                {"action": "inspect", "window": "w1", "windows": ["w1", "w2"]},
+                {"action": "save", "window": "w1", "windows": ["w1", "w2"], "name": "", "hints": {}},
+            ] if mode == "save" else [
+                {"action": "load", "window": "w1"},
+                {"action": "restore", "window": "w1", "layout": "saved", "panes": ["shell"],
+                 "selected": [], "positions": False},
+            ])
+            return
         assert requests == ([
             {"action": "save", "window": "w1", "name": "", "hints": {}},
             {"action": "inspect", "window": "w1"},
