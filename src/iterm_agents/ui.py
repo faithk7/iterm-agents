@@ -188,7 +188,7 @@ AGENT_MONITOR_HTML = (
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
   .label-editor { position: absolute; inset: 2px 4px auto; z-index: 10; }
-  .label-editor input { font-size: 11px; padding-block: 5px; }
+  .label-editor input { color: var(--ink); font-size: 11px; padding-block: 5px; }
   .ctx-menu {
     position: fixed;
     z-index: 20;

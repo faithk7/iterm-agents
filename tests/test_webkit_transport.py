@@ -417,6 +417,8 @@ const key = (target, key, shiftKey = false) => target.dispatchEvent(new Keyboard
 function enterName(name) {
   const input = document.querySelector('.label-editor input');
   input.value = name;
+  check(getComputedStyle(input).color === getComputedStyle(document.body).color,
+    'group editor uses the panel text color on its dark background');
   input.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true}));
 }
 function createGroup(id, name) {
