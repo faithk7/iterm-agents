@@ -12,7 +12,28 @@ from iterm_agents.screen_signals import (
 )
 
 
+@pytest.mark.parametrize(
+    ("agent", "screen"),
+    [
+        (AgentType.CODEX, '  • print("esc to interrupt)")\n\u203a Ask a question\n? for shortcuts'),
+        (AgentType.CODEX, 'print("Working (6s • esc to interrupt)")\n\u203a Ask a question'),
+        (AgentType.CODEX, '\u203a Working (6s • esc to interrupt)\n? for shortcuts'),
+        (AgentType.CURSOR, "Use ctrl+c to stop\n▄▄▄▄▄▄\n→ Add a follow-up\n▀▀▀▀▀▀"),
+        (AgentType.DEVIN, '│ print("(esc twice to interrupt)")\n──────\n❭ Ask Devin\n──────'),
+        (AgentType.KIMI, '• print("Working…")\n╭───────╮\n│ >     │\n╰───────╯'),
+        (AgentType.QODERCN, 'print("(esc to cancel, 5s)")\n──────\n * Type your message'),
+    ],
+)
+def test_quoted_activity_directly_above_idle_composer(agent: AgentType, screen: str) -> None:
+    assert not screen_shows_active_turn(agent, screen)
+
+
 class TestAgyScreenShowsActiveTurn:
+    @pytest.mark.parametrize("key", ["up", "↑"])
+    def test_queued_message_key(self, key: str) -> None:
+        screen = f"──────\n> \n──────\nPress {key} to edit queued messages"
+        assert screen_shows_active_turn(AgentType.AGY, screen)
+
     @pytest.mark.parametrize("footer", ["esc to cancel", "esc to cancel    Gemini 4 Neon · high"])
     def test_cancel_hint_below_composer_is_running(self, footer: str) -> None:
         screen = f"⣯  Generating...\n──────\n> \n──────\n{footer}\n   \n"
@@ -220,6 +241,11 @@ class TestDevinScreenShowsActiveTurn:
 
 
 class TestCodexScreenShowsActiveTurn:
+    @pytest.mark.parametrize("hint", [" •…", " • e…", " • es…", " • esc to i"])
+    def test_narrow_or_mid_resize(self, hint: str) -> None:
+        screen = f"• Working (6s{hint}\n──────\n\u203a Ask Codex to do\n──────"
+        assert screen_shows_active_turn(AgentType.CODEX, screen)
+
     def test_narrow_pane_clips_the_interrupt_hint(self) -> None:
         status = "  • Preparing local index.html (22m 44s • esc to int…  "
         composer = "\n    └ Tip: Press f3 to search.\n\n\u203a Ask Codex to do anything"
@@ -335,6 +361,11 @@ class TestCodexScreenShowsActiveTurn:
 
 
 class TestClaudeScreenShowsActiveTurn:
+    def test_spinner_without_timer_requires_interrupt_footer(self) -> None:
+        screen = "✳ Cultivating…\n ◐ medium · /effort\n──────\n\u276f \n──────\n ⏵⏵ auto mode on"
+        assert not screen_shows_active_turn(AgentType.CLAUDE, screen)
+        assert screen_shows_active_turn(AgentType.CLAUDE, screen + " · esc to interrupt · ← …")
+
     @pytest.mark.parametrize(
         "status",
         [

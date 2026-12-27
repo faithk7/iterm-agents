@@ -89,6 +89,72 @@ def _libsystem() -> ctypes.CDLL:
     return libc
 
 
+@functools.cache
+def _power_libraries() -> tuple[ctypes.CDLL, ctypes.CDLL]:
+    """Configure the IOKit snapshot and Core Foundation collection APIs once."""
+    io = ctypes.CDLL("/System/Library/Frameworks/IOKit.framework/IOKit")
+    cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    ptr = ctypes.c_void_p
+    index = ctypes.c_long
+    io.IOPMCopyAssertionsByProcess.argtypes = [ctypes.POINTER(ptr)]
+    cf.CFDictionaryGetCount.argtypes = [ptr]
+    cf.CFDictionaryGetCount.restype = index
+    cf.CFDictionaryGetKeysAndValues.argtypes = [ptr, ctypes.POINTER(ptr), ctypes.POINTER(ptr)]
+    cf.CFDictionaryGetKeysAndValues.restype = None
+    cf.CFDictionaryGetValue.argtypes = [ptr, ptr]
+    cf.CFDictionaryGetValue.restype = ptr
+    cf.CFArrayGetCount.argtypes = [ptr]
+    cf.CFArrayGetCount.restype = index
+    cf.CFArrayGetValueAtIndex.argtypes = [ptr, index]
+    cf.CFArrayGetValueAtIndex.restype = ptr
+    cf.CFNumberGetValue.argtypes = [ptr, index, ptr]
+    cf.CFNumberGetValue.restype = ctypes.c_bool
+    cf.CFStringCreateWithCString.argtypes = [ptr, ctypes.c_char_p, ctypes.c_uint32]
+    cf.CFStringCreateWithCString.restype = ptr
+    cf.CFEqual.argtypes = [ptr, ptr]
+    cf.CFEqual.restype = ctypes.c_bool
+    cf.CFRelease.argtypes = [ptr]
+    cf.CFRelease.restype = None
+    return io, cf
+
+
+def assertion_pids(reason: str) -> set[int]:
+    """Read the same per-process power assertions as pmset without launching it."""
+    io, cf = _power_libraries()
+    snapshot = ctypes.c_void_p()
+    if io.IOPMCopyAssertionsByProcess(ctypes.byref(snapshot)) or not snapshot:
+        raise OSError("No power assertion snapshot")
+    key = name = None
+    try:
+        utf8 = 0x08000100  # kCFStringEncodingUTF8
+        key = cf.CFStringCreateWithCString(None, b"AssertName", utf8)
+        name = cf.CFStringCreateWithCString(None, reason.encode(), utf8)
+        if not key or not name:
+            raise OSError("No assertion key")
+        # IOPMLib.h specifies CFNumber (kCFNumberIntType) keys and arrays of dictionaries.
+        count = cf.CFDictionaryGetCount(snapshot)
+        pids = (ctypes.c_void_p * count)()
+        groups = (ctypes.c_void_p * count)()
+        cf.CFDictionaryGetKeysAndValues(snapshot, pids, groups)
+        active: set[int] = set()
+        for pid, group in zip(pids, groups, strict=True):
+            for index in range(cf.CFArrayGetCount(group)):
+                assertion = cf.CFArrayGetValueAtIndex(group, index)
+                value = cf.CFDictionaryGetValue(assertion, key)
+                if value and cf.CFEqual(value, name):
+                    owner = ctypes.c_int()
+                    if not cf.CFNumberGetValue(pid, 9, ctypes.byref(owner)):
+                        raise OSError("Bad PID")
+                    active.add(owner.value)
+                    break
+        return active
+    finally:
+        # The dictionary owns all its keys and values.
+        for obj in (key, name, snapshot):
+            if obj:
+                cf.CFRelease(obj)
+
+
 def _parse_procargs(raw: bytes) -> list[str]:
     """Read KERN_PROCARGS2 argv without including the environment.
 

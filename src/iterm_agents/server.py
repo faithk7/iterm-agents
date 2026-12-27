@@ -208,11 +208,12 @@ class AgentMonitorServer:
         self._layout_lock = asyncio.Lock()
         self._resume_queue: ResumeQueue | None = None
         self._layout_dialog_windows: set[str] = set()
-        self._cursor_footer: dict[str, tuple[str, float]] = {}
+        self._cursor_footer: dict[str, tuple[int, str, float]] = {}
         self._scan_lock = asyncio.Lock()
         self._scan_rpc_gate = asyncio.Semaphore(self._SCAN_RPC_CONCURRENCY)
         self._scan_cache: tuple[float, list[SessionRow]] = (0.0, [])
         self._scan_refresh_task: asyncio.Task[None] | None = None
+        self._process_task: asyncio.Task[list[AgentInfo]] | None = None
         self._scanner_task: asyncio.Task[None] | None = None
         self._published: list[SessionRow] | None = None
         self._last_change = time.monotonic()
@@ -323,6 +324,7 @@ class AgentMonitorServer:
                 self._focus_worker_task,
                 self._focus_refresh_task,
                 self._scan_refresh_task,
+                self._process_task,
                 self._scanner_task,
             )
             if task is not None
@@ -539,7 +541,7 @@ class AgentMonitorServer:
         self._detached_tasks.add(task)
         task.add_done_callback(self._detached_done)
 
-    def _detached_done(self, task: asyncio.Task[None]) -> None:
+    def _detached_done(self, task: asyncio.Task[Any]) -> None:
         self._detached_tasks.discard(task)
         if not task.cancelled() and (error := task.exception()) is not None:
             print(f"iterm-agents: background task failed ({type(error).__name__})")
@@ -1180,33 +1182,45 @@ class AgentMonitorServer:
                 await self._ensure_toolbelts_visible(new_window_ids, activate_windows=False)
             )
 
-        # Collect session PIDs for agent-session mapping. Fetching pid and
-        # path per session serially costs two RPC round trips per session. The
-        # gather is bounded by _scan_rpc_gate so a focus request can enter the
-        # shared iTerm connection between small batches. The id map then lets
-        # focus clicks and focus-change updates skip a full app snapshot.
+        # One RPC per pane keeps the foreground PID and status in the same observation.
         all_sessions = list(self._sessions_by_id.values())
         self._scan_stage = "variables"
-        pids, paths = await asyncio.gather(
-            asyncio.gather(*(self._scan_session_variable(s, "pid") for s in all_sessions)),
-            asyncio.gather(*(self._scan_session_variable(s, "path") for s in all_sessions)),
+        variables = await asyncio.gather(
+            *(self._scan_session_variables(s.session_id) for s in all_sessions),
+            return_exceptions=True,  # Keep sibling RPCs under the scan deadline if one pane closes.
         )
         session_map: dict[int, iterm2.session.Session] = {}
         session_paths: dict[int, str] = {}
-        for session, pid, path in zip(all_sessions, pids, paths, strict=True):
+        foreground: dict[int, int] = {}
+        working: set[int] = set()
+        for session, result in zip(all_sessions, variables, strict=True):
+            if isinstance(result, BaseException):
+                raise result
+            pid, path, job, status = result
             if isinstance(pid, int):
                 session_map[pid] = session
                 session_paths[pid] = path if isinstance(path, str) else ""
+                if isinstance(job, int) and job > 0:
+                    foreground[pid] = job
+                    if status == "working":
+                        working.add(pid)
 
         # Native process reads and fallback subprocesses are blocking, so
         # keep detection off the event loop to let focus requests proceed.
-        session_pids = set(session_map.keys())
         self._scan_stage = "processes"
-        agents = await asyncio.to_thread(detect_agents, session_pids) if session_pids else []
+        agents = await self._scan_agents(set(session_map)) if session_map else []
         agent_by_session_pid: dict[int, AgentInfo] = {}
         for detected in agents:
-            if detected.session_pid is not None:
-                agent_by_session_pid[detected.session_pid] = detected
+            shell = detected.session_pid
+            if shell is None:
+                continue
+            # A background CLI can share the shell. Only the foreground job owns its status.
+            if detected.pid == foreground.get(shell):
+                if shell in working:
+                    detected.state = AgentState.RUNNING
+            elif shell in agent_by_session_pid:
+                continue
+            agent_by_session_pid[shell] = detected
 
         # Focus events update these maps during the scan. Do not reapply the
         # earlier layout snapshot after variables and process reads finish.
@@ -1238,12 +1252,12 @@ class AgentMonitorServer:
             )
         )
 
-        # Retain the previous Git result only while the path is still in use.
-        live_session_ids = {session.session_id for session in session_map.values()}
+        # Keep cached observations only while their owners are present.
+        cursor_sessions = {row["id"] for row in sessions_info if row["agent_type"] == "cursor"}
         self._cursor_footer = {
             session_id: entry
             for session_id, entry in self._cursor_footer.items()
-            if session_id in live_session_ids
+            if session_id in cursor_sessions
         }
         self._git_cache = {
             path: entry for path, entry in self._git_cache.items() if path in git_paths
@@ -1253,13 +1267,30 @@ class AgentMonitorServer:
         # never moves a card out from under the cursor.
         return sessions_info
 
-    async def _scan_session_variable(self, session: iterm2.session.Session, name: str) -> object:
-        """Read scan metadata without flooding iTerm's focus RPC queue."""
+    async def _scan_agents(self, pids: set[int]) -> list[AgentInfo]:
+        # Cancelling a scan cannot stop a blocked thread. Never reuse its stale observation.
+        if self._process_task is not None and not self._process_task.done():
+            raise asyncio.TimeoutError("Previous process scan still outstanding")
+        self._process_task = asyncio.create_task(asyncio.to_thread(detect_agents, pids))
+        try:
+            return await asyncio.shield(self._process_task)
+        except asyncio.CancelledError:
+            self._process_task.add_done_callback(self._detached_done)
+            raise
+
+    async def _scan_session_variables(
+        self, session_id: str
+    ) -> tuple[object, object, object, object]:
+        """Unset variables are null. A failed RPC cannot establish that a pane has no PID."""
         async with self._scan_rpc_gate:
-            if name == "pid":
-                # Failed reads are different from a valid session with no PID.
-                return await session.async_get_variable(name)
-            return await _session_variable(session, name)
+            result = await iterm2.rpc.async_variable(  # type: ignore[no-untyped-call]
+                self.connection, session_id, gets=["pid", "path", "jobPid", "status"]
+            )
+        response = result.variable_response
+        if response.status != iterm2.api_pb2.VariableResponse.OK:
+            raise iterm2.rpc.RPCException("Session variables unavailable")
+        pid, path, job, status = map(json.loads, response.values)
+        return pid, path, job, status
 
     async def _git_for(self, path: str) -> GitInfo | None:
         """Repo info for a path, cached briefly; sessions rarely move."""
@@ -1308,7 +1339,7 @@ class AgentMonitorServer:
         agent_state = agent.state.value if agent else ""
         if agent is not None and agent.state in (AgentState.IDLE, AgentState.UNKNOWN):
             if agent.agent_type is AgentType.CURSOR:
-                agent_state = await self._cursor_state_from_screen(session, agent_state)
+                agent_state = await self._cursor_state_from_screen(session, agent)
             # shortcut: Claude screens confirm known turns; never-started turns need events.
             elif agent.agent_type is not AgentType.CLAUDE or self._session_state.was_running(
                 session.session_id, agent.agent_type.value, agent.pid
@@ -1443,7 +1474,8 @@ class AgentMonitorServer:
         self, sessions: list[iterm2.session.Session], agents: dict[str, str]
     ) -> dict[str, Pane]:
         async def read(session: iterm2.session.Session) -> Pane:
-            path = await self._scan_session_variable(session, "path")
+            async with self._scan_rpc_gate:
+                path = await _session_variable(session, "path")
             return {
                 "id": session.session_id,
                 "title": session.name or "Terminal",
@@ -2471,38 +2503,29 @@ class AgentMonitorServer:
     ) -> str:
         """Upgrade an idle session while its live-turn hint is on screen."""
         text = await self._screen_text(session)
-        if text is None and agent_type in (
-            AgentType.AGY,
-            AgentType.CLAUDE,
-            AgentType.CODEX,
-            AgentType.QODERCN,
-        ):
+        if not text or text.isspace():
             return AgentState.UNKNOWN.value
-        if text is not None and screen_shows_active_turn(agent_type, text):
+        if screen_shows_active_turn(agent_type, text):
             return AgentState.RUNNING.value
         return agent_state
 
     async def _cursor_state_from_screen(
-        self, session: iterm2.session.Session, agent_state: str
+        self, session: iterm2.session.Session, agent: AgentInfo
     ) -> str:
         """Upgrade an idle Cursor session only while its footer is still moving."""
         text = await self._screen_text(session)
-        if text is None:
-            return agent_state
+        if not text or text.isspace():
+            return AgentState.UNKNOWN.value
         signature = cursor_activity_signature(text)
         session_id = session.session_id
         now = time.monotonic()
         if signature is None:
             self._cursor_footer.pop(session_id, None)
-            return agent_state
+            return agent.state.value
         previous = self._cursor_footer.get(session_id)
-        if previous is None or previous[0] != signature:
-            self._cursor_footer[session_id] = (signature, now)
-            previous_signature = None
-            age = 0.0
-        else:
-            previous_signature = previous[0]
-            age = now - previous[1]
-        if cursor_turn_is_live(signature, previous_signature, age):
+        if previous is None or previous[:2] != (agent.pid, signature):
+            self._cursor_footer[session_id] = (agent.pid, signature, now)
             return AgentState.RUNNING.value
-        return agent_state
+        if cursor_turn_is_live(signature, previous[1], now - previous[2]):
+            return AgentState.RUNNING.value
+        return agent.state.value

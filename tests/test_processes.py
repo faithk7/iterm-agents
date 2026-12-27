@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import time
 from unittest.mock import patch
 
 import pytest
@@ -14,11 +15,24 @@ from iterm_agents.processes import (
     _libproc_process_table,
     _parse_procargs,
     _ps_process_table,
+    assertion_pids,
     build_process_table,
 )
 
 
 class TestProcessTable:
+    @pytest.mark.skipif(sys.platform != "darwin", reason="IOKit is macOS-only")
+    def test_native_assertion_owner(self) -> None:
+        with subprocess.Popen(["/usr/bin/caffeinate", "-i", "-t", "3"]) as process:
+            try:
+                deadline = time.monotonic() + 2
+                while process.pid not in assertion_pids("caffeinate command-line tool"):
+                    assert time.monotonic() < deadline, "Missing power assertion"
+                    time.sleep(0.02)
+                assert process.pid not in assertion_pids("Codex is running an active turn")
+            finally:
+                process.terminate()
+
     def test_procargs_keep_empty_args_and_drop_the_environment(self) -> None:
         raw = (3).to_bytes(
             4, sys.byteorder

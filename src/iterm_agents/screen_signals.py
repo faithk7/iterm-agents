@@ -38,11 +38,14 @@ def screen_shows_active_turn(agent_type: AgentType, screen_text: str) -> bool:
 def agy_screen_shows_active_turn(screen_text: str) -> bool:
     """Match Antigravity CLI's cancel or queue hint below the live composer."""
     # shortcut: current agy footer layout, update the fixture if the footer changes.
-    lines = [line.strip() for line in screen_text.rstrip().splitlines()]
+    lines = screen_text.rstrip().rsplit("\n", 2)
     return (
         len(lines) >= 2
-        and lines[-2].startswith("──")
-        and re.match(r"^(?:esc to cancel|Press up to edit queued messages)(?:\s{2,}|$)", lines[-1])
+        and lines[-2].lstrip().startswith("──")
+        and re.match(
+            r"(?:esc to cancel|Press (?:up|↑) to edit queued messages)(?:\s{2,}|$)",
+            lines[-1].lstrip(),
+        )
         is not None
     )
 
@@ -59,6 +62,10 @@ def claude_screen_shows_active_turn(screen_text: str) -> bool:
         for index in range(prompt - 2, max(prompt - 14, -1), -1):
             line = lines[index].strip()
             if re.match(r"^[✢✳✶✻✽·*]\s+", line):
+                if line.endswith(("…", "...")) and any(
+                    "esc to interrupt" in footer for footer in lines[prompt + 1 :]
+                ):
+                    return True
                 status = " ".join(lines[index : min(index + 3, prompt - 1)]).strip()
                 return (
                     re.match(r"^[✢✳✶✻✽·*]\s+.+(?:…|\.\.\.)\s+\([0-9]+[hms]\b", status) is not None
@@ -70,18 +77,22 @@ def claude_screen_shows_active_turn(screen_text: str) -> bool:
 def codex_screen_shows_active_turn(screen_text: str) -> bool:
     """True while Codex's status line shows the interrupt hint.
 
-    Narrow panes clip the hint after the elapsed time. Require the timer
-    for partial hints and a composer or shortcuts footer below either form.
+    Narrow panes can clip even the first word of the interrupt hint.
+    Require the elapsed timer and a composer or shortcuts footer below it.
     """
     lines = screen_text.splitlines()
     hint = "esc to interrupt)"
     # shortcut: bounded lookahead for wrapped queues; extend fixtures for larger Codex footers.
     for index in range(len(lines) - 1, max(len(lines) - 17, -1), -1):
-        line = lines[index]
-        if hint not in line:
-            clipped = re.search(r"\((?:\d+[hm] )*\d+s • (esc[ a-z]*)…\s*$", line)
-            if not clipped or not hint.startswith(clipped[1]):
-                continue
+        line = lines[index].lstrip()
+        timer = re.search(r"\((?:\d+h )?(?:\d+m )?\d+s •", line)
+        if not timer or line.startswith("\u203a"):
+            continue
+        suffix = line[timer.end() :].strip()
+        if not suffix.startswith(hint + " ") and not (
+            suffix and hint.startswith(suffix.removesuffix("…"))
+        ):
+            continue
         for lookahead in range(index + 1, min(index + 13, len(lines))):
             stripped = lines[lookahead].lstrip()
             if stripped.startswith("\u203a") or "? for shortcuts" in stripped:
@@ -89,18 +100,10 @@ def codex_screen_shows_active_turn(screen_text: str) -> bool:
     return False
 
 
-_KIMI_BUSY_LABELS = (
-    "Working",
-    "Prompting",
-    "Orchestrating",
-    "Queued",
-    "Rate limited",
-    "Thinking",
-    "Compacting context",
-)
-
-_KIMI_BUSY_NEEDLES = tuple(
-    f"{label}{suffix}" for label in _KIMI_BUSY_LABELS for suffix in ("…", "...")
+_KIMI_BUSY = re.compile(
+    r"^\s*(?:[^\w\s]+\s+)?(?:· Tip:|"
+    r"(?:Working|Prompting|Orchestrating|Queued|Rate limited|Thinking|Compacting context)"
+    r"(?:…|\.\.\.)(?:\s|$))"
 )
 
 
@@ -118,8 +121,7 @@ def kimi_screen_shows_active_turn(screen_text: str) -> bool:
     """
     lines = screen_text.splitlines()
     for index in range(len(lines) - 1, max(len(lines) - 24, -1), -1):
-        line = lines[index]
-        if "· Tip:" not in line and not any(needle in line for needle in _KIMI_BUSY_NEEDLES):
+        if not _KIMI_BUSY.match(lines[index]):
             continue
         for lookahead in range(index + 1, min(index + 16, len(lines))):
             if lines[lookahead].lstrip().startswith(("╭", "│")):
@@ -138,8 +140,9 @@ def devin_screen_shows_active_turn(screen_text: str) -> bool:
     """
     lines = screen_text.splitlines()
     for index in range(len(lines) - 2, max(len(lines) - 12, -1), -1):
-        line = lines[index]
-        if "esc" in line and "to interrupt)" in line and lines[index + 1].lstrip().startswith("──"):
+        if lines[index + 1].lstrip().startswith("──") and re.search(
+            r"\(esc(?: twice| again)? to interrupt\)(?:\s|$)", lines[index]
+        ):
             return True
     return False
 
@@ -149,7 +152,9 @@ def qodercn_screen_shows_active_turn(screen_text: str) -> bool:
     # shortcut: current Qoder CN footer; update fixtures if its composer layout changes.
     lines = screen_text.splitlines()
     for index in range(len(lines) - 2, max(len(lines) - 12, -1), -1):
-        if "(esc to cancel," in lines[index] and lines[index + 1].lstrip().startswith("──"):
+        if lines[index + 1].lstrip().startswith("──") and re.search(
+            r"\(esc to cancel, \d[^)]*\)(?:\s|$)", lines[index]
+        ):
             return True
     return False
 
@@ -165,7 +170,7 @@ def cursor_activity_signature(screen_text: str) -> str | None:
     leftover footer frozen after the turn ends does not move at all.
     """
     footer = _cursor_footer_lines(screen_text)
-    if not any("ctrl+c to stop" in line for line in footer):
+    if not any(line.endswith("ctrl+c to stop") for line in footer):
         return None
     return _normalize_cursor_screen(screen_text)
 
@@ -192,18 +197,12 @@ def cursor_turn_is_live(
 
 
 def _cursor_footer_lines(screen_text: str) -> list[str]:
-    """The composer box and the status line directly above it."""
-    lines = [line.rstrip() for line in screen_text.splitlines()]
-    box = next((index for index, line in enumerate(lines) if "▄▄▄" in line), None)
-    if box is None:
-        return [line.strip() for line in lines if line.strip()][-8:]
-    start = box
-    previous = box - 1
-    while previous >= 0 and not lines[previous].strip():
-        previous -= 1
-    if previous >= 0:
-        start = previous
-    return [line.strip() for line in lines[start:] if line.strip()]
+    """Only the most recent composer can own the stop hint."""
+    lines = [line.strip() for line in screen_text.splitlines() if line.strip()]
+    for index in range(len(lines) - 1, -1, -1):
+        if lines[index].startswith(("▄▄▄", "→ ")):
+            return lines[index:]
+    return lines[-8:]
 
 
 def _codex_resuming(text: str) -> bool:

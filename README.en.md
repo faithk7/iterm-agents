@@ -183,8 +183,10 @@ The monitor reads local processes, Git metadata, and visible terminal text
 on your Mac. It serves the panel only on `127.0.0.1`. It detects agents in
 local iTerm2 sessions. Remote CLIs over SSH and desktop apps are unsupported.
 
-The monitor uses child processes, system activity, and English screen hints
-to infer when a turn ends. CLI updates can change those hints.
+When iTerm2 reports [`working`](https://iterm2.com/3.7/documentation-session-status.html)
+for the foreground agent, the panel can show **running** even if a narrow pane
+cuts off the activity hint. The monitor also checks child processes, power
+assertions, and English screen hints. CLI updates can change those hints.
 
 <details>
 <summary>Supported processes and detection details</summary>
@@ -196,12 +198,13 @@ to infer when a turn ends. CLI updates can change those hints.
 | Cursor Agent | `cursor-agent`, or `node` / `agent` running Cursor Agent's `index.js` |
 | Devin CLI | `devin` |
 | Kimi Code | `kimi` or `kimi-code` |
-| Qoder CN CLI | `qodercn` or `qoderclicn` |
+| Qoder CN CLI | `qodercn`, `qoderclicn`, or its versioned binary |
 | Antigravity CLI | `agy` or `antigravity` |
 
-For Claude Code, the monitor looks for a `caffeinate` child process. After
-that process exits, a spinner and elapsed timer can keep a known turn marked
-as running. A turn that never starts `caffeinate` can go undetected.
+For Claude Code, either a `caffeinate` child or a matching `working` status
+can identify a new turn. A spinner with a timer or interrupt hint can keep
+that turn marked as running. If neither initial signal appears, the monitor
+can miss the turn.
 
 See [process detection](src/iterm_agents/detector.py), [screen signals](src/iterm_agents/screen_signals.py),
 and [monitor diagnostics](docs/architecture.md#measuring-changes).

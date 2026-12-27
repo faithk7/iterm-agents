@@ -15,6 +15,7 @@ from collections import deque
 
 from iterm_agents.git_info import get_git_info
 from iterm_agents.models import AgentInfo, AgentState, AgentType, GitInfo, ProcessInfo
+from iterm_agents.processes import assertion_pids
 from iterm_agents.processes import build_process_table as _build_process_table
 from iterm_agents.screen_signals import (
     CURSOR_FOOTER_STALE_SECONDS,
@@ -142,14 +143,23 @@ def _is_cursor_agent(command: str) -> bool:
     `.../cursor-agent/versions/<version>/node` with `index.js` from that same
     directory. The editor process lives in Cursor.app and is ignored.
     """
-    if "Cursor.app" in command:
+    args = command.split(None, 3)
+    if not args or "Cursor.app" in args[0]:
         return False
-    name = _executable_name(command)
+    name = _comm_basename(args[0])
     if name == "cursor-agent":
         return True
-    if "/cursor-agent/" not in command or "index.js" not in command:
+    if name not in {"node", "agent"}:
         return False
-    return name in {"node", "agent", "cursor-agent"}
+    index = 2 if args[1:2] == ["--use-system-ca"] else 1
+    if len(args) <= index:
+        return False
+    script = args[index]
+    if script.startswith("-") or "Cursor.app" in script:
+        return False
+    return script.endswith("/index.js") and (
+        "/cursor-agent/" in script or "/Caskroom/cursor-cli/" in script
+    )
 
 
 # The Kimi Code CLI sets its process name to `kimi-code`. The desktop app is
@@ -172,10 +182,14 @@ def _classify(command: str) -> AgentType | None:
     agent_type = _EXECUTABLE_AGENT_TYPES.get(_executable_name(command))
     if agent_type is not None:
         return agent_type
-    if _is_claude_process(command):
+    if "claude" in command and _is_claude_process(command):
         return AgentType.CLAUDE
-    if _is_cursor_agent(command):
+    if "cursor-" in command and _is_cursor_agent(command):
         return AgentType.CURSOR
+    if "qoderclicn-" in command and re.fullmatch(
+        r".*/qoderclicn/qoderclicn-\d+\.\d+\.\d+", _executable_token(command)
+    ):
+        return AgentType.QODERCN
     return None
 
 
@@ -203,11 +217,13 @@ def _detect_claude_state(children: dict[int, list[ProcessInfo]], pid: int) -> Ag
 def _get_codex_active_pids() -> set[int] | None:
     """Get PIDs of codex processes that are actively running a turn.
 
-    Parses macOS `pmset -g assertions` output which includes per-process
-    IOKit power assertions. Codex creates an assertion with the reason
-    "Codex is running an active turn" when executing a turn.
+    Read IOKit directly, falling back to pmset if the native API is unavailable.
     None means the assertion read failed; an empty set is a valid idle result.
     """
+    reason = "Codex is running an active turn"
+    with contextlib.suppress(OSError, AttributeError):
+        return assertion_pids(reason)
+
     try:
         result = subprocess.run(
             ["pmset", "-g", "assertions"],
@@ -228,7 +244,7 @@ def _get_codex_active_pids() -> set[int] | None:
     lines = result.stdout.splitlines()
     for line in lines:
         # Lines look like: "   pid 90513(codex-aarch64-apple-darwin): [0x...] ... named: "...""
-        if "Codex is running an active turn" in line:
+        if reason in line:
             # Extract PID from "pid NNNN(" pattern
             for part in line.split():
                 if part.startswith("pid"):
@@ -299,8 +315,7 @@ def detect_agents(session_pids: set[int] | None = None) -> list[AgentInfo]:
     table = _build_process_table(session_pids)
     children = _build_children(table)
     agents: list[AgentInfo] = []
-    # Lazily fetched: `pmset` spawns a subprocess, so skip it entirely on
-    # scans where no codex process exists.
+    # Share one assertion snapshot across all relevant Codex processes.
     codex_active_pids: set[int] | None = None
     codex_assertions_read = False
 
@@ -308,6 +323,12 @@ def detect_agents(session_pids: set[int] | None = None) -> list[AgentInfo]:
         agent_type = _classify(proc.command)
         if agent_type is None or _has_agent_ancestor(table, proc.pid):
             continue
+
+        session_pid: int | None = None
+        if session_pids is not None:
+            session_pid = _find_ancestor_pid(table, proc.pid, session_pids)
+            if session_pid is None:
+                continue
 
         if agent_type is AgentType.CLAUDE:
             state = _detect_claude_state(children, proc.pid)
@@ -323,12 +344,6 @@ def detect_agents(session_pids: set[int] | None = None) -> list[AgentInfo]:
                 state = AgentState.UNKNOWN
         else:
             state = _detect_busy_child_state(children, proc.pid)
-
-        session_pid: int | None = None
-        if session_pids:
-            session_pid = _find_ancestor_pid(table, proc.pid, session_pids)
-            if session_pid is None:
-                continue  # not in any known session
 
         agents.append(
             AgentInfo(

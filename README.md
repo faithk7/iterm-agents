@@ -126,7 +126,7 @@ curl -fsSL https://raw.githubusercontent.com/faithk7/iterm-agents/main/install.s
 
 监控程序在 Mac 上读取本地进程、Git 仓库信息和终端可见文本。面板服务只监听 `127.0.0.1`。检测范围限于本地 iTerm2 会话，暂不支持通过 SSH 运行的远程智能体或桌面应用。
 
-监控程序根据子进程、系统活动和终端里的英文提示判断一轮任务何时结束。命令行工具升级后，提示文字可能发生变化。
+如果 iTerm2 报告的前台进程是当前智能体，且[会话状态](https://iterm2.com/3.7/documentation-session-status.html)为 `working`，即使窗格太窄、活动提示显示不全，面板也能显示 **running**。监控程序还会检查子进程、系统电源断言和终端里的英文提示。命令行工具升级后，提示文字可能发生变化。
 
 <details>
 <summary>支持的进程和检测细节</summary>
@@ -138,10 +138,10 @@ curl -fsSL https://raw.githubusercontent.com/faithk7/iterm-agents/main/install.s
 | Cursor Agent | `cursor-agent`，或通过 `node` / `agent` 运行的 Cursor Agent `index.js` |
 | Devin CLI | `devin` |
 | Kimi Code | `kimi` 或 `kimi-code` |
-| Qoder CN CLI | `qodercn` 或 `qoderclicn` |
+| Qoder CN CLI | `qodercn`、`qoderclicn` 或带版本号的 `qoderclicn` 可执行文件 |
 | Antigravity CLI | `agy` 或 `antigravity` |
 
-以 Claude Code 为例，监控程序会检查 `caffeinate` 子进程。该进程退出后，如果界面仍显示加载动画和计时器，面板会继续显示 **running**。从未启动过 `caffeinate` 的任务可能会漏检。
+对于 Claude Code，监控程序通过 `caffeinate` 子进程或匹配的前台 `working` 状态识别新任务。此后，如果界面仍显示加载动画，并带有计时器或中断提示，面板会继续显示 **running**。如果两个启动信号都没有出现，任务可能会漏检。
 
 详见[进程检测](src/iterm_agents/detector.py)、[屏幕信号](src/iterm_agents/screen_signals.py)和[监控诊断](docs/architecture.md#measuring-changes)。
 

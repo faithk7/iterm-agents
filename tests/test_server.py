@@ -4,10 +4,11 @@ import asyncio
 import json
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import iterm2.api_pb2
 import iterm2.rpc
@@ -195,6 +196,17 @@ def _patch_iterm(monkeypatch: pytest.MonkeyPatch, app: _App) -> None:
     async def fake_get_app(_connection: object) -> _App:
         return app
 
+    async def variables(_connection, session_id, *, gets):
+        session = next(
+            s for w in app.terminal_windows for t in w.tabs for s in t.sessions
+            if s.session_id == session_id
+        )
+        pid = await session.async_get_variable("pid")
+        values = {"pid": pid, "path": session._path}
+        response = iterm2.api_pb2.VariableResponse(values=[json.dumps(values.get(k)) for k in gets])
+        return SimpleNamespace(variable_response=response)
+
+    monkeypatch.setattr(iterm2.rpc, "async_variable", variables)
     monkeypatch.setattr("iterm_agents.server.iterm2.app.async_get_app", fake_get_app)
     monkeypatch.setattr(
         "iterm_agents.server.iterm2.mainmenu.MainMenu.async_get_menu_item_state",
@@ -511,7 +523,7 @@ class TestAgentMonitorServer:
     ) -> None:
         calls: list[str] = []
         started, release, focus = asyncio.Event(), asyncio.Event(), asyncio.Event()
-        sessions = [_GatedScanSession(pid, calls, started, release, focus) for pid in (1, 2)]
+        sessions = [_GatedScanSession(pid, calls, started, release, focus) for pid in (1, 2, 3, 4)]
         app = _App({"w1": True})
         app.terminal_windows[0].tabs = [_ScanTab(sessions, active_session_id="s-1")]
         _patch_iterm(monkeypatch, app)
@@ -818,15 +830,68 @@ class TestAgentMonitorServer:
         with pytest.raises(web.HTTPServiceUnavailable):
             await server._handle_sessions(None)
 
-    async def test_failed_pid_read_propagates_but_valid_missing_pid_does_not(self) -> None:
+    async def test_failed_pid_read_propagates_but_valid_missing_pid_does_not(self, monkeypatch):
         server = AgentMonitorServer(connection=None)  # type: ignore[arg-type]
-        session = SimpleNamespace(
-            async_get_variable=AsyncMock(side_effect=RuntimeError("RPC failed"))
-        )
+        rpc = AsyncMock(side_effect=RuntimeError("RPC failed"))
+        monkeypatch.setattr(iterm2.rpc, "async_variable", rpc)
         with pytest.raises(RuntimeError, match="RPC failed"):
-            await server._scan_session_variable(session, "pid")
-        session.async_get_variable = AsyncMock(return_value=None)
-        assert await server._scan_session_variable(session, "pid") is None
+            await server._scan_session_variables("s")
+        rpc.side_effect = None
+        reply = iterm2.api_pb2.VariableResponse(values=["null"] * 4)
+        rpc.return_value = SimpleNamespace(variable_response=reply)
+        assert await server._scan_session_variables("s") == (None, None, None, None)
+        reply.status = 1
+        with pytest.raises(iterm2.rpc.RPCException):
+            await server._scan_session_variables("s")
+
+    async def test_failed_variable_batch_leaves_no_sibling_reads(self, monkeypatch):
+        app = _App({"w1": True})
+        app.terminal_windows[0].tabs = [_ScanTab([_ScanSession(10), _ScanSession(11)])]
+        _patch_iterm(monkeypatch, app)
+        server = AgentMonitorServer(connection=None)
+        finished = asyncio.Event()
+
+        async def read(sid):
+            if sid == "s-10":
+                raise RuntimeError("pane closed")
+            try:
+                await asyncio.sleep(0.01)
+                return (11, None, None, None)
+            finally:
+                finished.set()
+
+        monkeypatch.setattr(server, "_scan_session_variables", read)
+        with pytest.raises(RuntimeError, match="pane closed"):
+            await server._scan_sessions()
+        assert finished.is_set()
+
+    @pytest.mark.parametrize("agent_type", list(AgentType))
+    async def test_foreground_status_can_start_a_turn_without_a_screen(
+        self, monkeypatch: pytest.MonkeyPatch, agent_type: AgentType
+    ) -> None:
+        app = _App({"w1": True})
+        app.terminal_windows[0].tabs = [_ScanTab([_ScanSession(10)])]
+        _patch_iterm(monkeypatch, app)
+        reply = iterm2.api_pb2.VariableResponse(values=["10", "null", "20", '"working"'])
+        rpc = AsyncMock(return_value=SimpleNamespace(variable_response=reply))
+        monkeypatch.setattr(iterm2.rpc, "async_variable", rpc)
+
+        def detect(_pids):
+            return [AgentInfo(agent_type, AgentState.IDLE, pid, 10) for pid in (20, 21)]
+
+        monkeypatch.setattr("iterm_agents.server.detect_agents", detect)
+        server = AgentMonitorServer(connection=None)
+        server._screen_text = AsyncMock(return_value="idle composer")
+        [row] = await server._scan_sessions()
+        rpc.assert_awaited_once_with(None, "s-10", gets=["pid", "path", "jobPid", "status"])
+        assert row["agent_pid"] == 20
+        assert row["agent_state"] == "running"
+        server._screen_text.assert_not_awaited()
+
+        for job, status in [(99, "working"), (20, "background"), (None, None), (20, "done")]:
+            reply.values[2:] = [json.dumps(job), json.dumps(status)]
+            [row] = await server._scan_sessions()
+            assert row["agent_state"] == "idle"
 
     async def test_codex_completion_uses_fresh_scans_shared_across_windows(
         self, monkeypatch: pytest.MonkeyPatch
@@ -885,6 +950,7 @@ class TestAgentMonitorServer:
             )
 
         monkeypatch.setattr("iterm_agents.detector.subprocess.run", pmset)
+        monkeypatch.setattr("iterm_agents.detector.assertion_pids", Mock(side_effect=OSError))
         server = AgentMonitorServer(connection=None)  # type: ignore[arg-type]
         session = SimpleNamespace(session_id="s-1", name="")
         server._screen_text = AsyncMock(
@@ -925,11 +991,21 @@ class TestAgentMonitorServer:
             response = await server._handle_sessions(None)
             assert json.loads(response.text)[0]["agent_state"] == expected
 
-    @pytest.mark.parametrize("agent_type", [AgentType.AGY, AgentType.CODEX, AgentType.QODERCN])
-    async def test_failed_screen_read_is_unknown(self, agent_type: AgentType) -> None:
+    @pytest.mark.parametrize("agent_type", list(AgentType))
+    @pytest.mark.parametrize("screen", [None, "  \n  "])
+    async def test_missing_screen_cannot_finish_a_turn(
+        self, agent_type: AgentType, screen: str | None
+    ) -> None:
         server = AgentMonitorServer(connection=None)  # type: ignore[arg-type]
-        server._screen_text = AsyncMock(return_value=None)
-        assert await server._screen_hint_state(_Session(""), agent_type, "idle") == "unknown"
+        session = _ScanSession(10)
+        agent = AgentInfo(agent_type, AgentState.RUNNING, 20, 10)
+        running = await server._session_row(10, session, "", agent, False, None)
+        server._session_state.apply([running])
+        agent.state = AgentState.IDLE
+        server._screen_text = AsyncMock(return_value=screen)
+        row = await server._session_row(10, session, "", agent, False, None)
+        assert row["agent_state"] == "unknown"
+        assert server._session_state.apply([row])[0]["agent_state"] == "running"
 
     @pytest.mark.parametrize(
         ("agent_type", "active_screens", "idle"),
@@ -1065,12 +1141,15 @@ class TestAgentMonitorServer:
         clock = {"now": 0.0}
         monkeypatch.setattr("iterm_agents.server.time.monotonic", lambda: clock["now"])
         session = _Session(_FROZEN_FOOTER)
+        agent = AgentInfo(AgentType.CURSOR, AgentState.IDLE, 20, 10)
 
-        assert await server._cursor_state_from_screen(session, "idle") == "running"
+        assert await server._cursor_state_from_screen(session, agent) == "running"
         clock["now"] = 10.0
-        assert await server._cursor_state_from_screen(session, "idle") == "running"
+        assert await server._cursor_state_from_screen(session, agent) == "running"
         clock["now"] = 31.0
-        assert await server._cursor_state_from_screen(session, "idle") == "idle"
+        assert await server._cursor_state_from_screen(session, agent) == "idle"
+        agent.pid = 21
+        assert await server._cursor_state_from_screen(session, agent) == "running"
 
     async def test_devin_interrupt_hint_is_running(self) -> None:
         server = AgentMonitorServer(connection=None)  # type: ignore[arg-type]
@@ -1592,6 +1671,42 @@ class TestAgentMonitorServer:
 
         release_scan.set()
         await asyncio.wait_for(scan_task, timeout=1)
+
+
+async def test_timed_out_process_read_is_not_duplicated_or_published(monkeypatch):
+    server = AgentMonitorServer(connection=None)
+    app = _App({"w1": True})
+    app.terminal_windows[0].tabs = [_ScanTab([_ScanSession(10)])]
+    _patch_iterm(monkeypatch, app)
+    loop = asyncio.get_running_loop()
+    started, release = asyncio.Event(), threading.Event()
+    calls = 0
+
+    def detect(pids):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(3)
+            return [AgentInfo(AgentType.CODEX, AgentState.RUNNING, 20, 10)]
+        return []
+
+    monkeypatch.setattr("iterm_agents.server.detect_agents", detect)
+    scan = asyncio.create_task(server._scan_sessions())
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        scan.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await scan
+        with pytest.raises(asyncio.TimeoutError):
+            await server._scan_sessions()
+        assert calls == 1
+    finally:
+        release.set()
+    await asyncio.wait_for(server._process_task, 1)
+    [row] = await server._scan_sessions()
+    assert calls == 2
+    assert row["agent_type"] == ""
 
 
 async def test_scan_timeout_preserves_snapshot_and_allows_next_scan(monkeypatch):

@@ -83,6 +83,24 @@ class TestIsAgentProcess:
         assert not _is_claude_process("claude-helper")
         assert not _is_codex_process("codex-sandbox")
 
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "node /tmp/server.js --input /tmp/cursor-agent/versions/v1/index.js",
+            "node -e /tmp/cursor-agent/versions/v1/index.js",
+            "node --eval=/tmp/cursor-agent/index.js",
+            "node --require=/tmp/cursor-agent/index.js /tmp/other.js",
+            "node /Applications/Cursor.app/Contents/Resources/app/cursor-agent/index.js",
+            "agent /tmp/cursor-agent/index.js.bak",
+        ],
+    )
+    def test_cursor_path_is_not_the_invoked_script(self, command: str) -> None:
+        assert not _is_agent_process(command)
+
+    def test_homebrew_cursor_node_launcher(self) -> None:
+        script = "/opt/homebrew/Caskroom/cursor-cli/2026.12.23-045d656/dist-package/index.js"
+        assert _is_agent_process(f"node --use-system-ca {script}")
+
     def test_is_agent_matches_either(self) -> None:
         assert _is_agent_process("claude")
         assert _is_agent_process("codex")
@@ -263,6 +281,11 @@ class TestDetectCodexState:
 
 
 class TestGetCodexActivePids:
+    @pytest.fixture(autouse=True)
+    def use_pmset_fallback(self):
+        with patch("iterm_agents.detector.assertion_pids", side_effect=OSError):
+            yield
+
     @pytest.mark.parametrize("active", [False, True])
     def test_invalid_utf8_in_unrelated_assertion_does_not_hide_codex(self, active: bool) -> None:
         # pmset can emit a device name containing a legacy-encoded byte.
@@ -334,6 +357,26 @@ class TestGetCodexActivePids:
 
 
 class TestDetectAgents:
+    def test_unrelated_codex_does_not_trigger_power_read(self) -> None:
+        table = _make_table([(10, 1, "zsh"), (20, 1, "codex")])
+        with (
+            patch("iterm_agents.detector._build_process_table", return_value=table),
+            patch("iterm_agents.detector._get_codex_active_pids") as power,
+        ):
+            assert detect_agents({10}) == []
+            power.assert_not_called()
+
+    def test_native_assertions_are_shared_without_spawning_pmset(self) -> None:
+        table = _make_table([(10, 1, "zsh"), (20, 10, "codex"), (21, 10, "codex")])
+        with (
+            patch("iterm_agents.detector._build_process_table", return_value=table),
+            patch("iterm_agents.detector.assertion_pids", return_value={21}) as power,
+            patch("iterm_agents.detector.subprocess.run") as run,
+        ):
+            assert [a.state.value for a in detect_agents({10})] == ["idle", "running"]
+            power.assert_called_once_with("Codex is running an active turn")
+            run.assert_not_called()
+
     def test_failed_assertions_are_unknown_unless_sandbox_is_busy(self) -> None:
         table = _make_table([(10, 1, "zsh"), (20, 10, "codex"), (40, 10, "codex")])
         with (
@@ -570,6 +613,7 @@ class TestDetectAgents:
             ("qodercn", AgentType.QODERCN),
             ("qoderclicn", AgentType.QODERCN),
             ("/Users/test/.local/bin/qoderclicn --resume", AgentType.QODERCN),
+            ("/Users/test/.qoder-cn/bin/qoderclicn/qoderclicn-1.1.106", AgentType.QODERCN),
             ("agy", AgentType.AGY),
             ("/Users/test/.local/bin/agy --continue", AgentType.AGY),
             ("/opt/homebrew/Caskroom/antigravity-cli/1.5.29,123/antigravity", AgentType.AGY),
@@ -595,6 +639,7 @@ class TestDetectAgents:
         [
             "echo qodercn",
             "qoderclicn-helper",
+            "echo /Users/test/.qoder-cn/bin/qoderclicn/qoderclicn-1.1.106",
             "/Applications/Qoder CN.app/Contents/MacOS/Electron",
             "node /Applications/Qoder CN.app/Contents/Resources/app/bin/qodercn",
         ],

@@ -8,7 +8,7 @@ serves a local panel. Modules follow those responsibilities:
 | `__main__.py` | CLI arguments, single-instance lock, iTerm2 event-loop entry |
 | `autolaunch.py` | Render and install the independent startup wrapper |
 | `models.py` | Shared agent/process/Git types and the `SessionRow` JSON contract |
-| `processes.py` | Blocking process snapshots via macOS libproc or `ps` |
+| `processes.py` | Blocking process snapshots via macOS libproc or `ps`, IOKit power assertions |
 | `detector.py` | Process classification, ancestry, and process/assertion activity signals |
 | `screen_signals.py` | Pure parsers for activity hints anchored to live composers |
 | `git_info.py` | Best-effort repository metadata and main-repo worktree grouping |
@@ -23,14 +23,19 @@ parsers do no I/O.
 
 ## From observation to display
 
-1. The server snapshots iTerm2's window/tab/pane layout and reads session shell
-   PIDs and directories. Scan RPCs share a semaphore so they do not flood the
-   connection used by focus requests.
+1. The server snapshots iTerm2's window/tab/pane layout. One RPC per pane reads
+   the shell PID, directory, foreground job PID, and session status together.
+   Scan RPCs share a semaphore to leave the connection available for focus requests.
 2. Process detection and Git reads run through `asyncio.to_thread`. They return
    values; mutable server state stays on the iTerm2 event loop.
 3. The detector associates agent processes with session shells by ancestry.
-   Idle or unknown agents can gain running evidence from their visible screen.
-   Cursor also tracks whether its screen signature has changed recently.
+   Codex processes share one IOKit assertion snapshot, with `pmset` as a fallback.
+   A matching foreground agent takes priority over background agents in the
+   same shell. Only a matching PID can use iTerm2's
+   [`working` status](https://iterm2.com/3.7/documentation-session-status.html)
+   to mark a turn running and skip the screen read. Other statuses and missing
+   variables leave process and screen checks in effect. Claude's screen check
+   confirms only previously observed turns.
 4. The server keeps raw observations separate from shared display rows. The
    state tracker adds labels and confirms completion before the server compares
    snapshots. Panels wait for a window binding before requesting rows. The
@@ -71,13 +76,18 @@ that the turn succeeded. Labels and acknowledgements live only in memory.
   Renaming, recoloring, or reordering that group gives the local members
   their own group so the other window keeps its settings.
 - Screen hints are tied to live composers because transcript text can quote
-  the same hints. A Cursor footer that stops changing eventually expires.
+  the same hints. Failed or blank screen reads are unknown observations.
+  A Cursor footer that stops changing expires after 30 seconds. A new PID
+  starts a new timer even if its screen looks identical.
 
 ## Validation and future boundaries
 
 Panel requests have an eight-second deadline covering response-body decoding;
 scan work has a six-second deadline. A timed-out scan invalidates completion
-confirmation, preserves the previous snapshot, and marks it stale. Timed-out
+confirmation, preserves the previous snapshot, and marks it stale. Only one
+process scan can be outstanding. If it outlives the deadline, the server
+discards its result and fails subsequent scans immediately while the worker
+is still busy. Timed-out
 Git reads remain shared so retries do not spawn additional threads for the
 same blocked directory. Four Git reads may run at once. After 200 ms the scan
 uses the last result for that directory or leaves metadata empty until a later
