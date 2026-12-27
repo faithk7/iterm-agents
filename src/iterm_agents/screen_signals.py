@@ -70,19 +70,18 @@ def claude_screen_shows_active_turn(screen_text: str) -> bool:
 def codex_screen_shows_active_turn(screen_text: str) -> bool:
     """True while Codex's status line shows the interrupt hint.
 
-    A running turn draws ``Working (<elapsed> • esc to interrupt)`` or
-    ``Compacting context (<elapsed> • esc to interrupt)`` above the composer.
-    The hint is redrawn in place, so it only exists on screen while the
-    turn is live. Anchoring it to the composer prompt
-    or the shortcuts footer below keeps transcript echoes of the same
-    string from matching; not every composer variant draws the same
-    prompt character.
+    Narrow panes clip the hint after the elapsed time. Require the timer
+    for partial hints and a composer or shortcuts footer below either form.
     """
     lines = screen_text.splitlines()
+    hint = "esc to interrupt)"
     # shortcut: bounded lookahead for wrapped queues; extend fixtures for larger Codex footers.
     for index in range(len(lines) - 1, max(len(lines) - 17, -1), -1):
-        if "esc to interrupt)" not in lines[index]:
-            continue
+        line = lines[index]
+        if hint not in line:
+            clipped = re.search(r"\((?:\d+[hm] )*\d+s • (esc[ a-z]*)…\s*$", line)
+            if not clipped or not hint.startswith(clipped[1]):
+                continue
         for lookahead in range(index + 1, min(index + 13, len(lines))):
             stripped = lines[lookahead].lstrip()
             if stripped.startswith("\u203a") or "? for shortcuts" in stripped:

@@ -220,6 +220,15 @@ class TestDevinScreenShowsActiveTurn:
 
 
 class TestCodexScreenShowsActiveTurn:
+    def test_narrow_pane_clips_the_interrupt_hint(self) -> None:
+        status = "  • Preparing local index.html (22m 44s • esc to int…  "
+        composer = "\n    └ Tip: Press f3 to search.\n\n\u203a Ask Codex to do anything"
+        assert screen_shows_active_turn(AgentType.CODEX, status + composer)
+        assert not screen_shows_active_turn(AgentType.CODEX, status)
+        assert not screen_shows_active_turn(AgentType.CODEX, "Use esc to int…" + composer)
+        unrelated = status.replace("int…", "can…")
+        assert not screen_shows_active_turn(AgentType.CODEX, unrelated + composer)
+
     @pytest.mark.parametrize("status", ["Working", "Compacting context"])
     def test_queued_message_below_the_status_line(self, status: str) -> None:
         screen = "\n".join(
