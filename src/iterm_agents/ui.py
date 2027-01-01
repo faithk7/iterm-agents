@@ -136,7 +136,7 @@ AGENT_MONITOR_HTML = (
     font-weight: 500; font-variant-numeric: tabular-nums; white-space: nowrap;
   }
   .agent {
-    position: relative; padding: 4px 10px; margin-top: 3px;
+    position: relative; padding: 5px 10px; margin-top: 3px;
     border-radius: 10px;
     background: var(--surface); box-shadow: var(--lift);
     cursor: pointer; -webkit-user-drag: element;

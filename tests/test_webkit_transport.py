@@ -454,7 +454,12 @@ function waitFor(condition, message) {
   const statusRect = statusEl.getBoundingClientRect();
   const branchRect = branchEl.getBoundingClientRect();
   const badgeRect = badgeEl.getBoundingClientRect();
-  check(firstRect.height >= 41 && firstRect.height <= 46,
+  const cardStyle = getComputedStyle(card(1));
+  check(cardStyle.paddingTop === '5px' && cardStyle.paddingBottom === '5px' &&
+    cardStyle.paddingLeft === '10px' && cardStyle.paddingRight === '10px',
+    `compact card padding: ${cardStyle.paddingTop} ${cardStyle.paddingRight} ` +
+    `${cardStyle.paddingBottom} ${cardStyle.paddingLeft}`);
+  check(firstRect.height >= 43 && firstRect.height <= 48,
     'compact two-row card height: ' + firstRect.height);
   check(Math.abs(statusRect.top - branchRect.top) <= 3 &&
     Math.abs(statusRect.top - badgeRect.top) <= 3,
