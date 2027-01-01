@@ -454,14 +454,15 @@ function waitFor(condition, message) {
   const statusRect = statusEl.getBoundingClientRect();
   const branchRect = branchEl.getBoundingClientRect();
   const badgeRect = badgeEl.getBoundingClientRect();
-  check(firstRect.height <= 46, 'compact two-row card height: ' + firstRect.height);
+  check(firstRect.height >= 41 && firstRect.height <= 46,
+    'compact two-row card height: ' + firstRect.height);
   check(Math.abs(statusRect.top - branchRect.top) <= 3 &&
     Math.abs(statusRect.top - badgeRect.top) <= 3,
     'status, branch, and agent badge share the compact top row');
   const cardFontSize = getComputedStyle(nameEl).fontSize;
-  check(getComputedStyle(statusEl).fontSize === cardFontSize &&
+  check(cardFontSize === '12px' && getComputedStyle(statusEl).fontSize === cardFontSize &&
     getComputedStyle(branchEl).fontSize === cardFontSize,
-    'status, branch, and session description use aligned font sizes');
+    'status, branch, and session description use aligned 12px font size');
   const prevTitle = nameEl.textContent;
   nameEl.textContent = 'we are working on a very long session title that must stay on one line';
   check(Math.abs(card(1).getBoundingClientRect().height - firstRect.height) < 1 &&

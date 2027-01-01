@@ -159,7 +159,7 @@ AGENT_MONITOR_HTML = (
   }
   .status {
     flex-shrink: 0; white-space: nowrap;
-    font-weight: 600; font-size: 11px; line-height: 15px; color: var(--muted);
+    font-weight: 600; font-size: 12px; line-height: 16px; color: var(--muted);
   }
   .running .status { color: var(--gold); }
   .awaiting-user .status { color: var(--mint); }
@@ -176,7 +176,7 @@ AGENT_MONITOR_HTML = (
   @keyframes done-glow { from { box-shadow: 0 0 12px #79d7bd70, inset 0 0 0 1px var(--mint); } }
   .agent-type, .label {
     flex-shrink: 0; margin-left: auto;
-    font-size: 10px; line-height: 14px; font-weight: 500;
+    font-size: 10px; line-height: 15px; font-weight: 500;
     padding: 0 6px; border-radius: var(--pill);
     background: #ffffff10; color: var(--muted);
   }
@@ -231,12 +231,12 @@ AGENT_MONITOR_HTML = (
   }
   .card-main { margin-top: 2px; gap: 6px; }
   .session-name {
-    flex: 1; min-width: 0; font-size: 11px; font-weight: 500; line-height: 15px;
+    flex: 1; min-width: 0; font-size: 12px; font-weight: 500; line-height: 16px;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
   .branch {
     flex: 1; min-width: 0;
-    color: #e2a68b; font-size: 11px; line-height: 15px;
+    color: #e2a68b; font-size: 12px; line-height: 16px;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
   .branch::before {
