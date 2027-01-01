@@ -551,8 +551,27 @@ for (const [name, displayed] of [
   context.sessionName = name;
   const html = vm.runInContext(
     "renderGroup('', '', [{id: 'case', name: sessionName, agent_state: 'idle'}])", context);
-  assert.ok(html.includes(`<div class="session-name">${displayed}</div>`));
+  assert.ok(html.includes(`<div class="session-name" title="${displayed}">${displayed}</div>`));
 }
+const compactHtml = vm.runInContext(
+  `renderGroup('repo', '/repo', [
+    {id: 'full', name: 'Long "quoted" title — ~/repo', branch: 'feat/"compact"',
+     label: 'p1 "fix"', agent_state: 'running', agent_type: 'codex'},
+    {id: 'label-only', name: '/repo', path: '/repo', label: 'note', agent_state: 'idle'},
+    {id: 'bare', name: '/repo', path: '/repo', branch: 'main', agent_state: 'idle'},
+  ])`, context);
+assert.ok(!compactHtml.includes('branch-row'), 'branch moves inline into the top row');
+assert.ok(compactHtml.includes(
+  '<span class="branch" title="feat/&quot;compact&quot;">feat/"compact"</span>'),
+  'branch renders with an escaped tooltip');
+assert.ok(compactHtml.includes(
+  '<div class="card-main"><div class="session-name" title="long &quot;quoted&quot; title">' +
+  'long "quoted" title</div><span class="label" title="p1 &quot;fix&quot;">p1 "fix"</span></div>'),
+  'title and label share the compact second row');
+assert.ok(compactHtml.includes('<div class="card-main"><span class="label" title="note">note</span></div>'),
+  'label-only session still renders its label');
+const bareCard = compactHtml.split('data-session="bare"')[1];
+assert.ok(!bareCard.includes('card-main'), 'title-less and label-less card omits empty second row');
 vm.runInContext(`allSessions = [
   {id: 'one', name: 'visible', agent_state: 'awaiting_user', awaiting_user: true, window_id: 'w1'},
   {id: 'two', name: 'hidden', agent_state: 'idle', window_id: 'w1'}

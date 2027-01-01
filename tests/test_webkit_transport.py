@@ -446,6 +446,28 @@ function waitFor(condition, message) {
 }
 (async () => {
   await waitFor(() => card(4), 'initial cards');
+  const firstRect = card(1).getBoundingClientRect();
+  const statusEl = card(1).querySelector('.status');
+  const branchEl = card(1).querySelector('.branch');
+  const badgeEl = card(1).querySelector('.agent-type');
+  const nameEl = card(1).querySelector('.session-name');
+  const statusRect = statusEl.getBoundingClientRect();
+  const branchRect = branchEl.getBoundingClientRect();
+  const badgeRect = badgeEl.getBoundingClientRect();
+  check(firstRect.height <= 46, 'compact two-row card height: ' + firstRect.height);
+  check(Math.abs(statusRect.top - branchRect.top) <= 3 &&
+    Math.abs(statusRect.top - badgeRect.top) <= 3,
+    'status, branch, and agent badge share the compact top row');
+  const cardFontSize = getComputedStyle(nameEl).fontSize;
+  check(getComputedStyle(statusEl).fontSize === cardFontSize &&
+    getComputedStyle(branchEl).fontSize === cardFontSize,
+    'status, branch, and session description use aligned font sizes');
+  const prevTitle = nameEl.textContent;
+  nameEl.textContent = 'we are working on a very long session title that must stay on one line';
+  check(Math.abs(card(1).getBoundingClientRect().height - firstRect.height) < 1 &&
+    document.documentElement.scrollWidth === 240,
+    'long session title clamps to one line without expanding card or overflowing sidebar');
+  nameEl.textContent = prevTitle;
   const toolbar = [...document.querySelectorAll('.header-actions button')];
   check(toolbar.length === 6 && toolbar.every(button =>
     button.offsetTop === toolbar[0].offsetTop && button.offsetWidth >= 24),

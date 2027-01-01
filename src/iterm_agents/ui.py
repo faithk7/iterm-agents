@@ -54,9 +54,9 @@ AGENT_MONITOR_HTML = (
 """
     + PANEL_CSS
     + """
-  body { padding: 8px; -webkit-user-select: none; user-select: none; }
+  body { padding: 6px 8px; -webkit-user-select: none; user-select: none; }
   input { -webkit-user-select: text; user-select: text; }
-  .header { display: flex; gap: 6px; margin-bottom: 8px; }
+  .header { display: flex; gap: 6px; margin-bottom: 6px; }
   .header-actions {
     display: flex; flex: 2; padding: 3px;
     border-radius: var(--radius); background: var(--surface); box-shadow: var(--lift);
@@ -70,7 +70,7 @@ AGENT_MONITOR_HTML = (
   .refresh-btn svg { width: 15px; height: 15px; }
   .refresh-btn:focus-visible { outline-offset: -1px; }
   #toggle-repositories:not([data-expand="true"]) .repo-expand-bar { display: none; }
-  .search { position: relative; margin-bottom: 8px; }
+  .search { position: relative; margin-bottom: 6px; }
   .search svg {
     position: absolute; top: 50%; left: 11px; transform: translateY(-50%);
     color: var(--muted); pointer-events: none;
@@ -99,29 +99,29 @@ AGENT_MONITOR_HTML = (
 
   /* Hand is scoped to card groups: a stale hit-test after click resolves to
      the group, keeping the pointer a hand over cards only, not page margins. */
-  .repo-group { margin-bottom: 9px; cursor: pointer; }
+  .repo-group { margin-bottom: 6px; cursor: pointer; }
   .repo-header {
     position: sticky; top: 0; z-index: 1;
-    display: flex; align-items: center; gap: 6px; padding: 5px 7px;
+    display: flex; align-items: center; gap: 6px; padding: 3px 6px;
     background: var(--canvas); color: #dfdcae; font-weight: 600;
-    border-radius: 10px;
+    border-radius: 8px;
   }
   .repo-header span:first-child { overflow-wrap: anywhere; }
   .chevron { color: var(--muted); line-height: 1; }
   .repo-header:hover { background: var(--surface); }
   .custom-group {
-    margin: 5px 0; padding: 4px;
-    border-radius: calc(var(--radius) + 4px);
+    margin: 4px 0; padding: 3px;
+    border-radius: var(--radius);
     background: color-mix(in srgb, var(--group-color) 16%, var(--canvas));
   }
   .custom-group-header {
     position: relative; cursor: pointer; -webkit-user-drag: element;
-    border-radius: 10px;
+    border-radius: 9px;
     background: color-mix(in srgb, var(--group-color) 85%, var(--canvas));
     color: var(--canvas);
   }
   .group-toggle {
-    display: flex; align-items: center; gap: 5px; width: 100%; padding: 6px 9px;
+    display: flex; align-items: center; gap: 5px; width: 100%; padding: 4px 8px;
     border-radius: inherit; font-size: 11px; font-weight: 600;
   }
   .group-toggle:hover { background: #ffffff1f; }
@@ -136,8 +136,8 @@ AGENT_MONITOR_HTML = (
     font-weight: 500; font-variant-numeric: tabular-nums; white-space: nowrap;
   }
   .agent {
-    position: relative; min-height: 40px; padding: 6px 12px; margin-top: 5px;
-    border-radius: var(--radius);
+    position: relative; padding: 4px 10px; margin-top: 3px;
+    border-radius: 10px;
     background: var(--surface); box-shadow: var(--lift);
     cursor: pointer; -webkit-user-drag: element;
   }
@@ -151,13 +151,16 @@ AGENT_MONITOR_HTML = (
   .drop-after { box-shadow: 0 2px var(--ring); }
   .agent.current::before {
     content: ''; position: absolute;
-    left: -4px; top: 22%; bottom: 22%; width: 3px;
+    left: -4px; top: 20%; bottom: 20%; width: 3px;
     border-radius: var(--pill); background: #9c8aff;
   }
-  .agent-top, .branch-row {
-    display: flex; align-items: center; justify-content: space-between; gap: 4px;
+  .agent-top, .card-main {
+    display: flex; align-items: center; gap: 5px;
   }
-  .status { font-weight: 600; font-size: 11px; color: var(--muted); }
+  .status {
+    flex-shrink: 0; white-space: nowrap;
+    font-weight: 600; font-size: 11px; line-height: 15px; color: var(--muted);
+  }
   .running .status { color: var(--gold); }
   .awaiting-user .status { color: var(--mint); }
   .done-mark { width: 12px; height: 12px; vertical-align: -2px; }
@@ -172,8 +175,9 @@ AGENT_MONITOR_HTML = (
   @keyframes pulse { 50% { transform: scale(.8); opacity: .65; } }
   @keyframes done-glow { from { box-shadow: 0 0 12px #79d7bd70, inset 0 0 0 1px var(--mint); } }
   .agent-type, .label {
-    font-size: 10px; line-height: 15px; font-weight: 500;
-    padding: 0 7px; border-radius: var(--pill);
+    flex-shrink: 0; margin-left: auto;
+    font-size: 10px; line-height: 14px; font-weight: 500;
+    padding: 0 6px; border-radius: var(--pill);
     background: #ffffff10; color: var(--muted);
   }
   .agent-type.agy { background: linear-gradient(to right, #234f85, #8d3043); color: #fff3f4; }
@@ -184,11 +188,13 @@ AGENT_MONITOR_HTML = (
   .agent-type.kimi { background: #253450; color: #a1c2fc; }
   .agent-type.qodercn { background: #214632; color: #89e2a7; }
   .label {
-    background: #dcdcaa16; color: #e6dfad; max-width: min(90px, 50%);
+    background: #dcdcaa16; color: #e6dfad; max-width: min(84px, 42%);
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
   .label-editor { position: absolute; inset: 2px 4px auto; z-index: 10; }
-  .label-editor input { color: var(--ink); font-size: 11px; padding-block: 5px; }
+  .label-editor input {
+    color: var(--ink); font-size: 11px; padding: 4px 8px; border-radius: 7px;
+  }
   .ctx-menu {
     position: fixed;
     z-index: 20;
@@ -223,11 +229,18 @@ AGENT_MONITOR_HTML = (
     font-size: 11px;
     overflow-wrap: anywhere;
   }
-  .session-name { margin-top: 2px; overflow-wrap: anywhere; font-weight: 500; }
-  .branch-row { margin-top: 2px; }
-  .branch {
-    color: #e2a68b; font-size: 11px;
+  .card-main { margin-top: 2px; gap: 6px; }
+  .session-name {
+    flex: 1; min-width: 0; font-size: 11px; font-weight: 500; line-height: 15px;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .branch {
+    flex: 1; min-width: 0;
+    color: #e2a68b; font-size: 11px; line-height: 15px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .branch::before {
+    content: '·'; margin-right: 5px; color: var(--muted); opacity: .6;
   }
   .count, .no-results {
     color: var(--muted); padding: 6px 0; font-size: 11px; text-align: center;
@@ -1612,29 +1625,32 @@ AGENT_MONITOR_HTML = (
       const typeBadge = s.agent_type
         ? `<span class="agent-type ${s.agent_type}">${s.agent_type}</span>`
         : '';
-      const labelTitle = s.label ? esc(s.label).replace(/"/g, '&quot;') : '';
-      const labelChip = s.label
-        ? `<span class="label" title="${labelTitle}">${esc(s.label)}</span>`
+      const attr = value => value.replace(/"/g, '&quot;');
+      const branch = s.branch ? esc(s.branch) : '';
+      const branchChip = branch
+        ? `<span class="branch" title="${attr(branch)}">${branch}</span>`
+        : '';
+      const label = s.label ? esc(s.label) : '';
+      const labelChip = label
+        ? `<span class="label" title="${attr(label)}">${label}</span>`
         : '';
       const displayName = (s.name || '')
         .replace(/\\s+\\|.*$/, '')
         .replace(/\\s+—\\s+[~/].*$/, '')
         .replace(/\\p{L}/u, c => c.toLowerCase());
-      const nameLine = s.name && s.name !== s.path
-        ? `<div class="session-name">${esc(displayName)}</div>`
+      const name = s.name && s.name !== s.path ? esc(displayName) : '';
+      const nameEl = name
+        ? `<div class="session-name" title="${attr(name)}">${name}</div>`
         : '';
-      const branchLine = s.branch || labelChip
-        ? `<div class="branch-row">
-             <span class="branch">${s.branch ? esc(s.branch) : ''}</span>
-             ${labelChip}
-           </div>`
+      const mainRow = nameEl || labelChip
+        ? `<div class="card-main">${nameEl}${labelChip}</div>`
         : '';
       return `<div class="agent-top">
           <span class="status">${meta.icon} ${meta.label}</span>
+          ${branchChip}
           ${typeBadge}
         </div>
-        ${nameLine}
-        ${branchLine}`;
+        ${mainRow}`;
     }
 
     function renderCard(s) {
